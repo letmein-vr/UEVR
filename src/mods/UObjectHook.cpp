@@ -2,9 +2,13 @@
 #include "utility/NascarHookCompatibility.hpp"
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <utility/Logging.hpp>
@@ -2364,6 +2368,80 @@ bool UObjectHook::try_track_outerworlds2_object(sdk::UObjectBase* object, bool r
     return false;
 }
 
+namespace {
+// Adoption log, rate-limited per context. Every add_component_by_class call adopts a brand-new component,
+// so a script that rebuilds components each tick logged one line per component: a Stalker 2 player's
+// 3-hour session reached 2.76M lines / 400 MB (16 components per tick from a Lua module). The first
+// adoption of each context is logged as before; after that one line per context per interval carries the
+// count, and a sustained high rate is reported as a warning naming the context.
+struct AdoptionLogState {
+    std::chrono::steady_clock::time_point last_report{};
+    uint64_t since_report{0};
+    uint64_t total{0};
+};
+
+constexpr auto ADOPTION_LOG_INTERVAL = std::chrono::seconds(10);
+constexpr uint64_t ADOPTION_CHURN_WARN_PER_INTERVAL = 500;
+
+std::mutex g_adoption_log_mutex;
+std::deque<std::string> g_adoption_log_context_storage; // stable storage for the map's string_view keys
+std::unordered_map<std::string_view, AdoptionLogState> g_adoption_log_states;
+
+void log_object_adoption(std::string_view context, uintptr_t object) {
+    const auto now = std::chrono::steady_clock::now();
+    bool first{false};
+    uint64_t since_report{0};
+    uint64_t total{0};
+    double seconds{0.0};
+
+    {
+        std::scoped_lock _{g_adoption_log_mutex};
+
+        auto it = g_adoption_log_states.find(context);
+        if (it == g_adoption_log_states.end()) {
+            const auto& key = g_adoption_log_context_storage.emplace_back(context);
+            it = g_adoption_log_states.emplace(std::string_view{key}, AdoptionLogState{}).first;
+            first = true;
+        }
+
+        auto& state = it->second;
+        ++state.total;
+        ++state.since_report;
+
+        if (!first && now - state.last_report < ADOPTION_LOG_INTERVAL) {
+            return;
+        }
+
+        seconds = first ? 0.0 : std::chrono::duration<double>(now - state.last_report).count();
+        since_report = state.since_report;
+        total = state.total;
+        state.last_report = now;
+        state.since_report = 0;
+    }
+
+    if (first || since_report <= 1) {
+        SPDLOG_INFO("[UObjectHook] Adopted untracked UObject from {}: {:x}", context, object);
+    } else if (since_report >= ADOPTION_CHURN_WARN_PER_INTERVAL) {
+        SPDLOG_WARN(
+            "[UObjectHook] {} untracked UObjects adopted from {} in the last {:.1f} s ({} total, latest {:x}) - "
+            "a plugin or script is creating objects continuously",
+            since_report,
+            context,
+            seconds,
+            total,
+            object);
+    } else {
+        SPDLOG_INFO(
+            "[UObjectHook] Adopted untracked UObject from {}: {:x} ({} adoptions in the last {:.1f} s, {} total)",
+            context,
+            object,
+            since_report,
+            seconds,
+            total);
+    }
+}
+} // namespace
+
 bool UObjectHook::try_track_object(
     sdk::UObjectBase* object,
     std::string_view context,
@@ -2395,7 +2473,7 @@ bool UObjectHook::try_track_object(
     const auto tracked = exists(object);
 
     if (tracked && !already_tracked) {
-        SPDLOG_INFO("[UObjectHook] Adopted untracked UObject from {}: {:x}", context, (uintptr_t)object);
+        log_object_adoption(context, (uintptr_t)object);
     } else if (!tracked) {
         SPDLOG_WARNING_EVERY_N_SEC(
             2,
