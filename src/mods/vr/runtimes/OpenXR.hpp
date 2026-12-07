@@ -553,6 +553,7 @@ public:
         UI_RIGHT, // For 2D view with stereoscopic
         FRAMEWORK_UI,
         BL4_RETICLE, // Borderlands 4 only: crosshair cropped from UI (Borderlands4ReticleLayer.hpp)
+        BL4_HUD_PANELS, // Borderlands 4 only: atlas of HUD rectangles (Borderlands4HudPanels.hpp)
 
         EXTRA_END,
 

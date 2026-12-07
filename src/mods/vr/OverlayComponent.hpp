@@ -8,6 +8,7 @@
 
 #include "Mod.hpp"
 #include "Borderlands4ReticleLayer.hpp"
+#include "Borderlands4HudPanels.hpp"
 
 #include "imgui.h"
 
@@ -67,6 +68,11 @@ public:
     // Borderlands 4 reticle layer state (see Borderlands4ReticleLayer.hpp); always inactive in other games
     bl4_reticle::State get_bl4_reticle_state() const {
         return m_bl4_reticle_state.snapshot();
+    }
+
+    // Borderlands 4 HUD panels state (see Borderlands4HudPanels.hpp); always inactive in other games
+    bl4_hud_panels::State get_bl4_hud_panels_state() const {
+        return m_bl4_hud_panels_state.snapshot();
     }
 
 private:
@@ -139,6 +145,8 @@ private:
 
     // set by the BL4 profile Lua every tick; never saved (see Borderlands4ReticleLayer.hpp)
     bl4_reticle::StateValue m_bl4_reticle_state{ "BL4_ReticleLayer" };
+    // set by the BL4 profile Lua; never saved (see Borderlands4HudPanels.hpp)
+    bl4_hud_panels::StateValue m_bl4_hud_panels_state{ "BL4_HudPanels" };
 
 public:
     OverlayComponent() 
@@ -163,6 +171,7 @@ public:
         // only reachable through set_mod_value in Borderlands 4
         if (bl4_reticle::is_current_game()) {
             m_options.push_back(m_bl4_reticle_state);
+            m_options.push_back(m_bl4_hud_panels_state);
         }
     }
 
@@ -201,6 +210,9 @@ private:
         std::optional<std::reference_wrapper<XrCompositionLayerQuad>> generate_bl4_reticle_quad(
             const bl4_reticle::State& state,
             const bl4_reticle::CropInfo& crop);
+        // Borderlands 4 only: one quad per HUD panel of the frame; returns how many get_bl4_hud_panel_layer() holds
+        uint32_t generate_bl4_hud_panel_quads(const bl4_hud_panels::Frame& frame);
+        XrCompositionLayerQuad& get_bl4_hud_panel_layer(uint32_t index) { return m_bl4_hud_panel_layers[index]; }
 
         std::optional<std::reference_wrapper<XrCompositionLayerQuad>> generate_dispatch_movie_layer();
         
@@ -213,6 +225,7 @@ private:
         UILayerPoseBasis m_daysgone_ahud_pose_basis{};
         XrCompositionLayerQuad m_framework_ui_layer{};
         XrCompositionLayerQuad m_bl4_reticle_layer{};
+        std::array<XrCompositionLayerQuad, bl4_hud_panels::MAX_PANELS> m_bl4_hud_panel_layers{};
         OverlayComponent* m_parent{ nullptr };
         
         friend class OverlayComponent;

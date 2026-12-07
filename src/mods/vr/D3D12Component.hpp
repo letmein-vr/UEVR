@@ -25,6 +25,7 @@
 #include "DispatchMovieOpenXR.hpp"
 #include "Stalker2NativeD3D12.hpp"
 #include "Borderlands4ReticleLayer.hpp"
+#include "Borderlands4HudPanels.hpp"
 
 #include "PDAFWPlugin.h"
 #include "NativeOpenXRArrayPolicy.hpp"
@@ -210,6 +211,21 @@ private:
     d3d12::TextureContext m_game_ui_tex{};
     // Borderlands 4 reticle layer: what the last UI copy cropped into the BL4_RETICLE swapchain
     bl4_reticle::CropInfo m_bl4_reticle_crop{};
+    // Borderlands 4 HUD panels: what the last UI copy put into the atlas and cleared from the UI
+    bl4_hud_panels::Frame m_bl4_hud_panels_frame{};
+    // staging = this frame's rectangles, clean = each panel's last image with nothing else crossing its rectangle
+    // (copied to the swapchain). One binary occlusion query per panel says whether its rectangle's edge has HUD content;
+    // the result predicates the clean update and the erase in the same frame. Atlas size, in the UI's format.
+    d3d12::TextureContext m_bl4_hud_panels_staging{};
+    d3d12::TextureContext m_bl4_hud_panels_clean{};
+    ComPtr<ID3D12QueryHeap> m_bl4_hud_panels_queries{};
+    ComPtr<ID3D12Resource> m_bl4_hud_panels_predicates{};
+    DXGI_FORMAT m_bl4_hud_panels_tex_format{DXGI_FORMAT_UNKNOWN};
+    bl4_hud_panels::Frame m_bl4_hud_panels_clean_layout{};
+    std::unique_ptr<DirectX::DX12::SpriteBatch> m_bl4_hud_panels_edge_batch{};
+    bool ensure_bl4_hud_panel_resources(ID3D12Device* device, const D3D12_RESOURCE_DESC& ui_desc);
+    void begin_bl4_hud_panel_predicates(ID3D12GraphicsCommandList* cmd_list, uint32_t count);
+    void end_bl4_hud_panel_predicates(ID3D12GraphicsCommandList* cmd_list);
     // colour-key passes (shaders/bl4_reticle_key.fx): src = a copy of the UI centre (sampled), out = the extracted,
     // recoloured crosshair (copied to the BL4_RETICLE swapchain). Both SWAPCHAIN_SIZE square, in the UI's format.
     d3d12::TextureContext m_bl4_reticle_src{};

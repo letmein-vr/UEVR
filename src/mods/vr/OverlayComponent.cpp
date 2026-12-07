@@ -1283,6 +1283,87 @@ std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::
     return layer;
 }
 
+// Borderlands 4 HUD panels (see Borderlands4HudPanels.hpp): one quad per atlas region, posed from the newest controller
+// aim pose or HMD pose. Controller offsets use the aim frame: forward, right, up.
+uint32_t OverlayComponent::OpenXR::generate_bl4_hud_panel_quads(const bl4_hud_panels::Frame& frame) {
+    auto& vr = VR::get();
+
+    if (!frame.valid || !vr->is_gui_enabled()) {
+        return 0;
+    }
+
+    const auto swapchain_it = vr->m_openxr->swapchains.find((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS);
+    if (swapchain_it == vr->m_openxr->swapchains.end()) {
+        return 0;
+    }
+
+    // forward, right, up -> OpenXR (X right, Y up, -Z forward)
+    const auto to_xr = [](const glm::vec3& v) { return glm::vec3{v.y, v.z, -v.x}; };
+
+    const auto hmd_index = (uint32_t)vr->get_hmd_index();
+    const auto hmd_pos = glm::vec3{vr->get_position(hmd_index)};
+    const auto hmd_rot = glm::normalize(glm::quat{vr->get_rotation(hmd_index)});
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < frame.count && i < bl4_hud_panels::MAX_PANELS; ++i) {
+        const auto& region = frame.regions[i];
+        const auto& panel = frame.state.panels[region.panel];
+
+        auto attach_pos = hmd_pos;
+        auto attach_rot = hmd_rot;
+
+        if (panel.attach != bl4_hud_panels::ATTACH_HEAD) {
+            const auto controller_index = (uint32_t)(panel.attach == bl4_hud_panels::ATTACH_LEFT_CONTROLLER
+                ? vr->get_left_controller_index()
+                : vr->get_right_controller_index());
+            attach_pos = glm::vec3{vr->get_position(controller_index, false)};
+            attach_rot = glm::normalize(glm::quat{vr->get_rotation(controller_index, false)});
+        }
+
+        const auto position = attach_pos + attach_rot * (to_xr(panel.location_cm) * 0.01f);
+        auto orientation = hmd_rot;
+
+        if (panel.face_head) {
+            const auto to_panel = position - hmd_pos;
+            const auto distance = glm::length(to_panel);
+
+            if (std::isfinite(distance) && distance >= 0.01f) {
+                // quad +Z towards the viewer, +Y along the HMD's up
+                const auto axis_z = -to_panel / distance;
+                auto axis_x = glm::cross(hmd_rot * glm::vec3{0.0f, 1.0f, 0.0f}, axis_z);
+                axis_x = glm::length(axis_x) < 1.0e-4f ? hmd_rot * glm::vec3{1.0f, 0.0f, 0.0f} : glm::normalize(axis_x);
+                orientation = glm::normalize(glm::quat_cast(glm::mat3{axis_x, glm::cross(axis_z, axis_x), axis_z}));
+            }
+        } else {
+            orientation = attach_rot;
+        }
+
+        // the panel's own angle applies on top of either base orientation
+        orientation = glm::normalize(orientation *
+            glm::angleAxis(glm::radians(panel.rotation_deg.y), glm::vec3{0.0f, 1.0f, 0.0f}) *
+            glm::angleAxis(glm::radians(panel.rotation_deg.x), glm::vec3{1.0f, 0.0f, 0.0f}) *
+            glm::angleAxis(glm::radians(panel.rotation_deg.z), glm::vec3{0.0f, 0.0f, 1.0f}));
+
+        const auto width_m = panel.width_cm * 0.01f;
+        auto& layer = m_bl4_hud_panel_layers[count++];
+        layer = {};
+        layer.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+        layer.next = nullptr;
+        layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT; // same as the UI quad = same look
+        layer.space = vr->m_openxr->stage_space;
+        layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        layer.subImage.swapchain = swapchain_it->second.handle;
+        layer.subImage.imageRect.offset = {(int32_t)region.atlas_x, (int32_t)region.atlas_y};
+        layer.subImage.imageRect.extent = {(int32_t)region.width, (int32_t)region.height};
+        layer.subImage.imageArrayIndex = 0;
+        layer.pose.orientation = runtimes::OpenXR::to_openxr(orientation);
+        layer.pose.position = runtimes::OpenXR::to_openxr(position);
+        layer.size = {width_m, width_m * (float)region.height / (float)region.width};
+    }
+
+    return count;
+}
+
 // Borderlands 4 reticle layer (see Borderlands4ReticleLayer.hpp). The aim ray is rebuilt every frame from the live
 // controller pose and the muzzle offset/direction Lua measured in the game's motion controller component frame, so
 // the reticle follows the gun without game-thread latency; only the hit distance comes from the game. The quad faces

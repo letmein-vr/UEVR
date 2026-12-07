@@ -97,3 +97,19 @@ float4 SpritePixelShaderRemove(float4 color    : COLOR0,
 
     return tex;
 }
+
+// HUD panels (Borderlands4HudPanels.hpp): drawn over a thin strip along a panel rectangle's edge inside an occlusion
+// query, with colour writes off. A pixel with more HUD alpha than color.a survives, so the query says "something other
+// than the panel's own element crosses this rectangle".
+[RootSignature(SpriteStaticRS)]
+float4 SpritePixelShaderHudEdge(float4 color    : COLOR0,
+    float2 texCoord : TEXCOORD0) : SV_Target0
+{
+    const float4 tex = Texture.Sample(TextureSampler, texCoord);
+
+    if (tex.a <= color.a) {
+        discard;
+    }
+
+    return tex;
+}

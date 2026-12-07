@@ -39,6 +39,7 @@ call :CompileShader alpha_luminance_sprite_ps vs SpriteVertexShader
 call :CompileShader bl4_reticle_key vs SpriteVertexShader
 call :CompileShader bl4_reticle_key ps SpritePixelShaderExtract
 call :CompileShader bl4_reticle_key ps SpritePixelShaderRemove
+call :CompileShader bl4_reticle_key ps SpritePixelShaderHudEdge
 
 if %error% == 0 (
     echo Shaders compiled ok

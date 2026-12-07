@@ -33,6 +33,7 @@
 #include "shaders/Compiled/bl4_reticle_key_SpriteVertexShader.inc"
 #include "shaders/Compiled/bl4_reticle_key_SpritePixelShaderExtract.inc"
 #include "shaders/Compiled/bl4_reticle_key_SpritePixelShaderRemove.inc"
+#include "shaders/Compiled/bl4_reticle_key_SpritePixelShaderHudEdge.inc"
 
 #include "d3d12/DirectXTK.hpp"
 
@@ -4274,25 +4275,153 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                             }
                         }
 
-                        if (bl4_reticle_box) {
-                            const auto crop_box = *bl4_reticle_box;
+                        // Borderlands 4 HUD panels (Borderlands4HudPanels.hpp). The HUD is one flattened image, so other
+                        // content (item cards, markers) can sit on top of a panel's rectangle. A panel's element never
+                        // reaches the rectangle's edge, so HUD pixels on that edge mean something else is crossing it:
+                        // then this panel keeps its last clean image and its rectangle stays on the HUD, untouched.
+                        m_bl4_hud_panels_frame.valid = false;
+
+                        if (bl4_reticle::is_current_game() &&
+                            !ue58_ui_uses_shader_conversion &&
+                            m_game_ui_tex.texture.Get() == ui_submit_texture &&
+                            m_game_ui_tex.rtv_heap != nullptr &&
+                            vr->is_gui_enabled())
+                        {
+                            const auto panels = vr->get_overlay_component().get_bl4_hud_panels_state();
+
+                            if (panels.active) {
+                                // not is_using_controllers(): that turns off after a few idle seconds without a button press
+                                const auto controllers_available = vr->is_using_controllers_within(std::chrono::hours{24});
+                                uint32_t shown_mask = 0;
+
+                                for (uint32_t i = 0; i < panels.count; ++i) {
+                                    if (panels.panels[i].attach == bl4_hud_panels::ATTACH_HEAD || controllers_available) {
+                                        shown_mask |= 1u << i;
+                                    }
+                                }
+
+                                const auto ui_desc = ui_submit_texture->GetDesc();
+                                const auto frame = bl4_hud_panels::build_frame(panels, (uint32_t)ui_desc.Width, ui_desc.Height, shown_mask);
+
+                                if (frame.valid && ensure_bl4_hud_panel_resources(device, ui_desc)) {
+                                    const auto layout_changed = !bl4_hud_panels::same_layout(frame, m_bl4_hud_panels_clean_layout);
+                                    const auto update_panels = [this, ui_submit_texture, frame, layout_changed](d3d12::CommandContext& commands, ID3D12Resource* atlas) {
+                                        constexpr auto SRV_STATE = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                                        constexpr auto RTV_STATE = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                                        auto* const cmd_list = commands.cmd_list.Get();
+                                        auto* const staging = m_bl4_hud_panels_staging.texture.Get();
+                                        auto* const clean = m_bl4_hud_panels_clean.texture.Get();
+
+                                        const auto atlas_box = [](const bl4_hud_panels::Region& region) {
+                                            return D3D12_BOX{region.atlas_x, region.atlas_y, 0,
+                                                region.atlas_x + region.width, region.atlas_y + region.height, 1};
+                                        };
+
+                                        if (layout_changed) {
+                                            const float transparent[4]{0.0f, 0.0f, 0.0f, 0.0f};
+                                            commands.clear_rtv(m_bl4_hud_panels_clean, transparent, RTV_STATE);
+                                        }
+
+                                        for (uint32_t i = 0; i < frame.count; ++i) {
+                                            const auto& region = frame.regions[i];
+                                            D3D12_BOX box{region.src_x, region.src_y, 0,
+                                                region.src_x + region.width, region.src_y + region.height, 1};
+                                            commands.copy_region(ui_submit_texture, staging, &box, region.atlas_x, region.atlas_y, 0,
+                                                ENGINE_SRC_COLOR, SRV_STATE);
+                                        }
+
+                                        // any pixel on the rectangle's edge with HUD alpha passes the shader and the query
+                                        for (uint32_t i = 0; i < frame.count; ++i) {
+                                            const auto& region = frame.regions[i];
+                                            const auto left = (LONG)region.atlas_x;
+                                            const auto top = (LONG)region.atlas_y;
+                                            const auto right = left + (LONG)region.width;
+                                            const auto bottom = top + (LONG)region.height;
+                                            const auto edge = (LONG)bl4_hud_panels::EDGE_WIDTH;
+                                            const std::array<RECT, 4> strips{
+                                                RECT{left, top, right, top + edge},
+                                                RECT{left, bottom - edge, right, bottom},
+                                                RECT{left, top, left + edge, bottom},
+                                                RECT{right - edge, top, right, bottom},
+                                            };
+
+                                            cmd_list->BeginQuery(m_bl4_hud_panels_queries.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, i);
+                                            for (const auto& strip : strips) {
+                                                d3d12::render_srv_to_rtv(m_bl4_hud_panels_edge_batch.get(), cmd_list,
+                                                    m_bl4_hud_panels_staging, m_bl4_hud_panels_clean, strip, strip,
+                                                    SRV_STATE, RTV_STATE, std::nullopt,
+                                                    DirectX::XMFLOAT4{1.0f, 1.0f, 1.0f, bl4_hud_panels::EDGE_ALPHA});
+                                            }
+                                            cmd_list->EndQuery(m_bl4_hud_panels_queries.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, i);
+                                        }
+
+                                        // only panels with a clear edge take the new image
+                                        begin_bl4_hud_panel_predicates(cmd_list, frame.count);
+                                        for (uint32_t i = 0; i < frame.count; ++i) {
+                                            const auto& region = frame.regions[i];
+                                            auto box = atlas_box(region);
+                                            cmd_list->SetPredication(m_bl4_hud_panels_predicates.Get(), i * sizeof(UINT64), D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+                                            commands.copy_region(staging, clean, &box, region.atlas_x, region.atlas_y, 0, SRV_STATE, RTV_STATE);
+                                        }
+                                        end_bl4_hud_panel_predicates(cmd_list);
+
+                                        for (uint32_t i = 0; i < frame.count; ++i) {
+                                            const auto& region = frame.regions[i];
+                                            auto box = atlas_box(region);
+                                            commands.copy_region(clean, atlas, &box, region.atlas_x, region.atlas_y, 0, RTV_STATE, RTV_STATE);
+                                        }
+                                        commands.has_commands = true;
+                                    };
+
+                                    if (m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS,
+                                            nullptr, update_panels, std::nullopt, ENGINE_SRC_COLOR))
+                                    {
+                                        m_bl4_hud_panels_frame = frame;
+                                        m_bl4_hud_panels_clean_layout = frame;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (bl4_reticle_box || m_bl4_hud_panels_frame.valid) {
+                            const auto reticle_box = bl4_reticle_box;
                             m_openxr.copy(
                                 (uint32_t)runtimes::OpenXR::SwapchainIndex::UI,
                                 ui_submit_texture,
-                                [&, crop_box](d3d12::CommandContext& commands, ID3D12Resource* render_target) {
+                                [&, reticle_box](d3d12::CommandContext& commands, ID3D12Resource* render_target) {
                                     draw_2d_view(commands, render_target);
 
                                     // erase the key-coloured pixels: copy the centre, draw it back through the remove shader
-                                    auto box = crop_box;
-                                    commands.copy_region(m_game_ui_tex.texture.Get(), m_bl4_reticle_src.texture.Get(), &box, 0, 0, 0,
-                                        ENGINE_SRC_COLOR, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                                    const auto side = (LONG)(crop_box.right - crop_box.left);
-                                    const RECT src_rect{0, 0, side, side};
-                                    const RECT dst_rect{(LONG)crop_box.left, (LONG)crop_box.top, (LONG)crop_box.right, (LONG)crop_box.bottom};
-                                    d3d12::render_srv_to_rtv(m_bl4_reticle_remove_batch.get(), commands.cmd_list.Get(),
-                                        m_bl4_reticle_src, m_game_ui_tex, src_rect, dst_rect,
-                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, ENGINE_SRC_COLOR,
-                                        std::nullopt, DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, ui_invert_alpha});
+                                    if (reticle_box) {
+                                        const auto crop_box = *reticle_box;
+                                        auto box = crop_box;
+                                        commands.copy_region(m_game_ui_tex.texture.Get(), m_bl4_reticle_src.texture.Get(), &box, 0, 0, 0,
+                                            ENGINE_SRC_COLOR, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                                        const auto side = (LONG)(crop_box.right - crop_box.left);
+                                        const RECT src_rect{0, 0, side, side};
+                                        const RECT dst_rect{(LONG)crop_box.left, (LONG)crop_box.top, (LONG)crop_box.right, (LONG)crop_box.bottom};
+                                        d3d12::render_srv_to_rtv(m_bl4_reticle_remove_batch.get(), commands.cmd_list.Get(),
+                                            m_bl4_reticle_src, m_game_ui_tex, src_rect, dst_rect,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, ENGINE_SRC_COLOR,
+                                            std::nullopt, DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, ui_invert_alpha});
+                                    }
+
+                                    // clear the HUD rectangles shown as panels, except where other content crosses them
+                                    if (m_bl4_hud_panels_frame.valid) {
+                                        auto* const cmd_list = commands.cmd_list.Get();
+                                        const float transparent[4]{0.0f, 0.0f, 0.0f, ui_invert_alpha};
+
+                                        begin_bl4_hud_panel_predicates(cmd_list, m_bl4_hud_panels_frame.count);
+                                        for (uint32_t i = 0; i < m_bl4_hud_panels_frame.count; ++i) {
+                                            const auto& region = m_bl4_hud_panels_frame.regions[i];
+                                            const D3D12_RECT rect{(LONG)region.src_x, (LONG)region.src_y,
+                                                (LONG)(region.src_x + region.width), (LONG)(region.src_y + region.height)};
+                                            cmd_list->SetPredication(m_bl4_hud_panels_predicates.Get(), i * sizeof(UINT64), D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+                                            commands.clear_rtv_rects(m_game_ui_tex, transparent, &rect, 1, ENGINE_SRC_COLOR);
+                                        }
+                                        end_bl4_hud_panel_predicates(cmd_list);
+                                    }
+
                                     commands.has_commands = true;
                                 },
                                 clear_rt,
@@ -5147,6 +5276,20 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             }
 
+            // Borderlands 4 HUD panels, above the UI quad (their rectangles were cleared from it in this frame's UI copy)
+            if (!suppress_ui_copy &&
+                !use_2d_screen &&
+                m_bl4_hud_panels_frame.valid &&
+                bl4_reticle::is_current_game() &&
+                m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS))
+            {
+                const auto panel_count = openxr_overlay.generate_bl4_hud_panel_quads(m_bl4_hud_panels_frame);
+
+                for (uint32_t i = 0; i < panel_count; ++i) {
+                    quad_layers.push_back((XrCompositionLayerBaseHeader*)&openxr_overlay.get_bl4_hud_panel_layer(i));
+                }
+            }
+
             // Borderlands 4 reticle layer, above the UI quad and below the UEVR menu
             if (!suppress_ui_copy &&
                 !use_2d_screen &&
@@ -5457,6 +5600,108 @@ void D3D12Component::log_openxr_swapchain_recreate(VR* vr, uint32_t reasons, uin
 
 // Borderlands 4 reticle colour key: the two SWAPCHAIN_SIZE textures, in the UI resource's format so region copies
 // from the UI and into the reticle swapchain stay valid. src rests in PIXEL_SHADER_RESOURCE, out in RENDER_TARGET.
+bool D3D12Component::ensure_bl4_hud_panel_resources(ID3D12Device* device, const D3D12_RESOURCE_DESC& ui_desc) {
+    if (m_bl4_hud_panels_edge_batch == nullptr || device == nullptr) {
+        return false;
+    }
+
+    if (m_bl4_hud_panels_staging.srv_heap != nullptr && m_bl4_hud_panels_clean.rtv_heap != nullptr &&
+        m_bl4_hud_panels_clean.srv_heap != nullptr && m_bl4_hud_panels_queries != nullptr &&
+        m_bl4_hud_panels_predicates != nullptr && m_bl4_hud_panels_tex_format == ui_desc.Format)
+    {
+        return true;
+    }
+
+    m_bl4_hud_panels_staging.reset();
+    m_bl4_hud_panels_clean.reset();
+    m_bl4_hud_panels_queries.Reset();
+    m_bl4_hud_panels_predicates.Reset();
+    m_bl4_hud_panels_tex_format = DXGI_FORMAT_UNKNOWN;
+    m_bl4_hud_panels_clean_layout = {};
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = bl4_hud_panels::ATLAS_WIDTH;
+    desc.Height = bl4_hud_panels::ATLAS_HEIGHT;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = ui_desc.Format;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    D3D12_HEAP_PROPERTIES heap_props{};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    const auto create = [&](d3d12::TextureContext& ctx, D3D12_RESOURCE_STATES state, const wchar_t* name) {
+        ComPtr<ID3D12Resource> tex{};
+        if (FAILED(device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&tex)))) {
+            return false;
+        }
+        tex->SetName(name);
+        return ctx.setup(device, tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, name);
+    };
+
+    D3D12_QUERY_HEAP_DESC query_desc{};
+    query_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    query_desc.Count = bl4_hud_panels::MAX_PANELS;
+
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = bl4_hud_panels::MAX_PANELS * sizeof(UINT64);
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    if (!create(m_bl4_hud_panels_staging, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, L"BL4 HUD Panels Staging") ||
+        !create(m_bl4_hud_panels_clean, D3D12_RESOURCE_STATE_RENDER_TARGET, L"BL4 HUD Panels Clean") ||
+        FAILED(device->CreateQueryHeap(&query_desc, IID_PPV_ARGS(&m_bl4_hud_panels_queries))) ||
+        FAILED(device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_bl4_hud_panels_predicates))))
+    {
+        spdlog::error("[VR] Borderlands 4 HUD panels: failed to create the GPU resources (format {})", (uint32_t)ui_desc.Format);
+        m_bl4_hud_panels_staging.reset();
+        m_bl4_hud_panels_clean.reset();
+        m_bl4_hud_panels_queries.Reset();
+        m_bl4_hud_panels_predicates.Reset();
+        return false;
+    }
+
+    m_bl4_hud_panels_predicates->SetName(L"BL4 HUD Panels Predicates");
+    m_bl4_hud_panels_tex_format = ui_desc.Format;
+    spdlog::info("[VR] Borderlands 4 HUD panels: resources {}x{} format {}",
+        bl4_hud_panels::ATLAS_WIDTH, bl4_hud_panels::ATLAS_HEIGHT, (uint32_t)ui_desc.Format);
+    return true;
+}
+
+// Each command list resolves the queries itself and leaves the buffer in COPY_DEST, so a skipped list cannot strand it.
+void D3D12Component::begin_bl4_hud_panel_predicates(ID3D12GraphicsCommandList* cmd_list, uint32_t count) {
+    cmd_list->ResolveQueryData(m_bl4_hud_panels_queries.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0, count,
+        m_bl4_hud_panels_predicates.Get(), 0);
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = m_bl4_hud_panels_predicates.Get();
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PREDICATION;
+    cmd_list->ResourceBarrier(1, &barrier);
+}
+
+void D3D12Component::end_bl4_hud_panel_predicates(ID3D12GraphicsCommandList* cmd_list) {
+    cmd_list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = m_bl4_hud_panels_predicates.Get();
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PREDICATION;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    cmd_list->ResourceBarrier(1, &barrier);
+}
+
 bool D3D12Component::ensure_bl4_reticle_textures(ID3D12Device* device, const D3D12_RESOURCE_DESC& ui_desc) {
     if (m_bl4_reticle_extract_batch == nullptr || m_bl4_reticle_remove_batch == nullptr || device == nullptr) {
         return false;
@@ -6087,6 +6332,14 @@ void D3D12Component::on_reset(VR* vr) {
     m_ui_batch_alpha_invert.reset();
     m_bl4_reticle_extract_batch.reset();
     m_bl4_reticle_remove_batch.reset();
+    m_bl4_hud_panels_edge_batch.reset();
+    m_bl4_hud_panels_staging.reset();
+    m_bl4_hud_panels_clean.reset();
+    m_bl4_hud_panels_queries.Reset();
+    m_bl4_hud_panels_predicates.Reset();
+    m_bl4_hud_panels_tex_format = DXGI_FORMAT_UNKNOWN;
+    m_bl4_hud_panels_clean_layout = {};
+    m_bl4_hud_panels_frame = {};
     m_bl4_reticle_src.reset();
     m_bl4_reticle_out.reset();
     m_bl4_reticle_tex_format = DXGI_FORMAT_UNKNOWN;
@@ -6447,6 +6700,18 @@ bool D3D12Component::setup() {
             bl4_reticle_key_SpritePixelShaderRemove,
             bl4_reticle_key_SpriteVertexShader,
             remove_pd);
+
+        // HUD panels edge test: only the occlusion query matters, nothing is written
+        DirectX::SpriteBatchPipelineStateDescription edge_pd{DirectX::RenderTargetState{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN}};
+        auto& edge_blend = edge_pd.blendDesc.RenderTarget[0];
+        edge_blend.BlendEnable = FALSE;
+        edge_blend.LogicOpEnable = FALSE;
+        edge_blend.RenderTargetWriteMask = 0;
+        m_bl4_hud_panels_edge_batch = setup_sprite_batch_pso(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            bl4_reticle_key_SpritePixelShaderHudEdge,
+            bl4_reticle_key_SpriteVertexShader,
+            edge_pd);
     }
 
     spdlog::info("[VR] d3d12 textures have been setup");
@@ -6701,6 +6966,20 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
 
     // Borderlands 4 reticle layer: the crosshair cropped from the UI (same format, so a region copy works)
     if (bl4_reticle::is_current_game()) {
+        // HUD panels atlas (Borderlands4HudPanels.hpp): same format as the UI, so region copies work
+        auto hud_panels_swapchain_create_info = desktop_rt_swapchain_create_info;
+        hud_panels_swapchain_create_info.width = bl4_hud_panels::ATLAS_WIDTH;
+        hud_panels_swapchain_create_info.height = bl4_hud_panels::ATLAS_HEIGHT;
+
+        auto hud_panels_desc = desktop_rt_desc;
+        hud_panels_desc.Width = bl4_hud_panels::ATLAS_WIDTH;
+        hud_panels_desc.Height = bl4_hud_panels::ATLAS_HEIGHT;
+
+        spdlog::info("[VR] Creating Borderlands 4 HUD panels swapchain {}x{}", bl4_hud_panels::ATLAS_WIDTH, bl4_hud_panels::ATLAS_HEIGHT);
+        if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS, hud_panels_swapchain_create_info, hud_panels_desc)) {
+            return err;
+        }
+
         auto reticle_swapchain_create_info = desktop_rt_swapchain_create_info;
         reticle_swapchain_create_info.width = bl4_reticle::SWAPCHAIN_SIZE;
         reticle_swapchain_create_info.height = bl4_reticle::SWAPCHAIN_SIZE;
