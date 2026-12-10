@@ -70,9 +70,13 @@ public:
         return m_bl4_reticle_state.snapshot();
     }
 
-    // Borderlands 4 HUD panels state (see Borderlands4HudPanels.hpp); always inactive in other games
+    // UI panels state (see Borderlands4HudPanels.hpp): BL4_HudPanels in Borderlands 4, else the generic UI_Panels value
     bl4_hud_panels::State get_bl4_hud_panels_state() const {
-        return m_bl4_hud_panels_state.snapshot();
+        auto state = m_bl4_hud_panels_state.snapshot();
+        if (!state.active) {
+            state = m_ui_panels_state.snapshot();
+        }
+        return state;
     }
 
 private:
@@ -146,7 +150,9 @@ private:
     // set by the BL4 profile Lua every tick; never saved (see Borderlands4ReticleLayer.hpp)
     bl4_reticle::StateValue m_bl4_reticle_state{ "BL4_ReticleLayer" };
     // set by the BL4 profile Lua; never saved (see Borderlands4HudPanels.hpp)
-    bl4_hud_panels::StateValue m_bl4_hud_panels_state{ "BL4_HudPanels" };
+    bl4_hud_panels::StateValue m_bl4_hud_panels_state{ "BL4_HudPanels", true };
+    // the same panels for any game's profile Lua (e.g. the Stalker 2 VR selection wheel); never saved
+    bl4_hud_panels::StateValue m_ui_panels_state{ "UI_Panels", false };
 
 public:
     OverlayComponent() 
@@ -173,6 +179,9 @@ public:
             m_options.push_back(m_bl4_reticle_state);
             m_options.push_back(m_bl4_hud_panels_state);
         }
+
+        // any game: profile Lua UI panels (inactive until Lua sets it)
+        m_options.push_back(m_ui_panels_state);
     }
 
     // OpenXR
@@ -226,6 +235,10 @@ private:
         XrCompositionLayerQuad m_framework_ui_layer{};
         XrCompositionLayerQuad m_bl4_reticle_layer{};
         std::array<XrCompositionLayerQuad, bl4_hud_panels::MAX_PANELS> m_bl4_hud_panel_layers{};
+        // latched attach poses (panel latch > 0), per panel index: the latch value they were taken for
+        std::array<uint32_t, bl4_hud_panels::MAX_PANELS> m_hud_panel_latch_ids{};
+        std::array<glm::vec3, bl4_hud_panels::MAX_PANELS> m_hud_panel_latch_pos{};
+        std::array<glm::quat, bl4_hud_panels::MAX_PANELS> m_hud_panel_latch_rot{};
         OverlayComponent* m_parent{ nullptr };
         
         friend class OverlayComponent;

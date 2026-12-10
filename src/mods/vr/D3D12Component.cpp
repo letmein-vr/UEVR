@@ -4281,8 +4281,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         // then this panel keeps its last clean image and its rectangle stays on the HUD, untouched.
                         m_bl4_hud_panels_frame.valid = false;
 
-                        if (bl4_reticle::is_current_game() &&
-                            !ue58_ui_uses_shader_conversion &&
+                        // any game: inactive unless the profile Lua sets BL4_HudPanels (BL4) or UI_Panels
+                        if (!ue58_ui_uses_shader_conversion &&
                             m_game_ui_tex.texture.Get() == ui_submit_texture &&
                             m_game_ui_tex.rtv_heap != nullptr &&
                             vr->is_gui_enabled())
@@ -5280,7 +5280,6 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             if (!suppress_ui_copy &&
                 !use_2d_screen &&
                 m_bl4_hud_panels_frame.valid &&
-                bl4_reticle::is_current_game() &&
                 m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS))
             {
                 const auto panel_count = openxr_overlay.generate_bl4_hud_panel_quads(m_bl4_hud_panels_frame);
@@ -5602,6 +5601,17 @@ void D3D12Component::log_openxr_swapchain_recreate(VR* vr, uint32_t reasons, uin
 // from the UI and into the reticle swapchain stay valid. src rests in PIXEL_SHADER_RESOURCE, out in RENDER_TARGET.
 bool D3D12Component::ensure_bl4_hud_panel_resources(ID3D12Device* device, const D3D12_RESOURCE_DESC& ui_desc) {
     if (m_bl4_hud_panels_edge_batch == nullptr || device == nullptr) {
+        return false;
+    }
+
+    // the textures take the UI's format but get B8G8R8A8_UNORM views (and the edge PSO renders B8G8R8A8_UNORM):
+    // only valid for a B8G8R8A8_UNORM or B8G8R8A8_TYPELESS UI. Anything else: no panels (logged once per format).
+    if (ui_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && ui_desc.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS) {
+        static DXGI_FORMAT logged_format = DXGI_FORMAT_UNKNOWN;
+        if (logged_format != ui_desc.Format) {
+            logged_format = ui_desc.Format;
+            spdlog::warn("[VR] UI panels: unsupported UI texture format {}, panels stay off", (uint32_t)ui_desc.Format);
+        }
         return false;
     }
 
@@ -6700,8 +6710,10 @@ bool D3D12Component::setup() {
             bl4_reticle_key_SpritePixelShaderRemove,
             bl4_reticle_key_SpriteVertexShader,
             remove_pd);
+    }
 
-        // HUD panels edge test: only the occlusion query matters, nothing is written
+    // UI panels edge test (any game, Borderlands4HudPanels.hpp): only the occlusion query matters, nothing is written
+    {
         DirectX::SpriteBatchPipelineStateDescription edge_pd{DirectX::RenderTargetState{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN}};
         auto& edge_blend = edge_pd.blendDesc.RenderTarget[0];
         edge_blend.BlendEnable = FALSE;
@@ -6964,9 +6976,9 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
         return err;
     }
 
-    // Borderlands 4 reticle layer: the crosshair cropped from the UI (same format, so a region copy works)
-    if (bl4_reticle::is_current_game()) {
-        // HUD panels atlas (Borderlands4HudPanels.hpp): same format as the UI, so region copies work
+    // UI panels atlas (Borderlands4HudPanels.hpp; BL4_HudPanels / UI_Panels, any game): same format as the UI, so
+    // region copies work
+    {
         auto hud_panels_swapchain_create_info = desktop_rt_swapchain_create_info;
         hud_panels_swapchain_create_info.width = bl4_hud_panels::ATLAS_WIDTH;
         hud_panels_swapchain_create_info.height = bl4_hud_panels::ATLAS_HEIGHT;
@@ -6975,11 +6987,14 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
         hud_panels_desc.Width = bl4_hud_panels::ATLAS_WIDTH;
         hud_panels_desc.Height = bl4_hud_panels::ATLAS_HEIGHT;
 
-        spdlog::info("[VR] Creating Borderlands 4 HUD panels swapchain {}x{}", bl4_hud_panels::ATLAS_WIDTH, bl4_hud_panels::ATLAS_HEIGHT);
+        spdlog::info("[VR] Creating UI panels swapchain {}x{}", bl4_hud_panels::ATLAS_WIDTH, bl4_hud_panels::ATLAS_HEIGHT);
         if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS, hud_panels_swapchain_create_info, hud_panels_desc)) {
             return err;
         }
+    }
 
+    // Borderlands 4 reticle layer: the crosshair cropped from the UI (same format, so a region copy works)
+    if (bl4_reticle::is_current_game()) {
         auto reticle_swapchain_create_info = desktop_rt_swapchain_create_info;
         reticle_swapchain_create_info.width = bl4_reticle::SWAPCHAIN_SIZE;
         reticle_swapchain_create_info.height = bl4_reticle::SWAPCHAIN_SIZE;

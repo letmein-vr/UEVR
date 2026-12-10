@@ -1320,6 +1320,18 @@ uint32_t OverlayComponent::OpenXR::generate_bl4_hud_panel_quads(const bl4_hud_pa
             attach_rot = glm::normalize(glm::quat{vr->get_rotation(controller_index, false)});
         }
 
+        // latched: the attach pose of the frame the latch value changed, held in the play space from then on
+        if (panel.latch > 0 && region.panel < bl4_hud_panels::MAX_PANELS) {
+            if (m_hud_panel_latch_ids[region.panel] != panel.latch) {
+                m_hud_panel_latch_ids[region.panel] = panel.latch;
+                m_hud_panel_latch_pos[region.panel] = attach_pos;
+                m_hud_panel_latch_rot[region.panel] = attach_rot;
+            }
+
+            attach_pos = m_hud_panel_latch_pos[region.panel];
+            attach_rot = m_hud_panel_latch_rot[region.panel];
+        }
+
         const auto position = attach_pos + attach_rot * (to_xr(panel.location_cm) * 0.01f);
         auto orientation = hmd_rot;
 
