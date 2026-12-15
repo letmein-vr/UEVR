@@ -42,6 +42,7 @@ struct Binding;
 #include "UE58OwnedUITexture.hpp"
 #include "Pre57SlateSafety.hpp"
 #include "GalacticRacerOwnedTexture.hpp"
+#include "HellraiserCaptureLayout.hpp"
 #include "utility/BufferedRTTextureCall.hpp"
 #include "Subnautica2BetaRenderTarget.hpp"
 #include "StupidNeverDiesUI.hpp"
@@ -59,6 +60,8 @@ struct FRDGTexture;
 struct VRRenderTargetManager_418;
 struct UCanvas;
 struct IStereoLayers;
+
+namespace uevr::openxr_submit_guard { struct StaleCapture; }
 
 namespace sdk {
 struct FSceneViewStateInterface;
@@ -89,6 +92,8 @@ public:
         uint32_t height{};
         std::optional<uevr::ue58_owned_ui::Resource> ue58_owned_resource{};
         std::optional<uevr::swgr_owned::Resource> swgr_owned_resource{};
+        std::optional<uevr::hellraiser_capture::Resource> womansim_owned_resource{};
+        std::optional<uevr::subnautica2_beta::proton_capture::Resource> subnautica2_proton_resource{};
     };
 
     struct Everspace2D3D12SceneTargetSnapshot {
@@ -292,6 +297,9 @@ public:
     uint64_t get_scene_capture_generation() const {
         return scene_capture_generation.load(std::memory_order_acquire);
     }
+    uintptr_t get_subnautica2_portable_scene_rhi() const {
+        return subnautica2_portable_scene_rhi.load(std::memory_order_acquire);
+    }
     void set_render_target(FRHITexture2D* rt) { render_target = rt; }
     void reset_ue58_scene_target_observation() {
         ue58_pending_scene_target = nullptr;
@@ -329,6 +337,11 @@ public:
     void set_dedicated_ui_target(FRHITexture2D* rt, uint32_t width = 0, uint32_t height = 0);
     bool prepare_sw_zero_company_dedicated_ui_target(FRHITexture2D* rt, uint32_t width, uint32_t height);
     bool is_sw_zero_company_dedicated_ui_target_prepared(FRHITexture2D* rt) const;
+    struct MibHudTarget {
+        uintptr_t render_target{};
+        std::shared_ptr<const void> owner;
+    };
+    std::optional<MibHudTarget> try_retain_mib_hud_target(uint32_t width, uint32_t height, const char*& reason);
     bool try_get_pre57_slate_ui_native(FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native);
     bool try_get_sw_zero_company_pinned_ui_resource(FRHITexture2D* rt, ID3D12Resource*& native) const;
     void inherit_dedicated_ui_state_from(VRRenderTargetManager_Base& source, const char* reason);
@@ -362,7 +375,7 @@ public:
         return m_viewport_force_separate_rt_offset; 
     }
 
-    bool create_scene_capture();
+    bool create_scene_capture(uint64_t missing_proton_owner_generation = 0);
     void destroy_scene_capture();
 
     sdk::UTexture* get_scene_capture_utexture();
@@ -405,7 +418,9 @@ protected:
         FRHITexture2D* rhi_texture,
         uint64_t generation,
         const uevr::ue58_owned_ui::Resource* ue58_owned_resource = nullptr,
-        IUnknown* validated_native = nullptr);
+        IUnknown* validated_native = nullptr,
+        const uevr::hellraiser_capture::Resource* womansim_owned_resource = nullptr,
+        const uevr::subnautica2_beta::proton_capture::Resource* subnautica2_proton_resource = nullptr);
     std::shared_ptr<const SceneCaptureTargetSnapshot> get_preservable_scene_capture_for_same_size_reallocation(
         uint32_t width,
         uint32_t height) const;
@@ -513,6 +528,7 @@ protected:
     uintptr_t texture_extract_func{0};
     uintptr_t texture_finalize_callsite{0};
     std::optional<uevr::subnautica2_beta::FinalizeOutput> subnautica2_beta_finalize_output;
+    std::atomic_uintptr_t subnautica2_portable_scene_rhi{};
     uintptr_t texture_extract_callsite{0};
 
     std::vector<uint8_t> texture_create_insn_bytes{};
@@ -890,6 +906,7 @@ public:
         sdk::FSceneViewStateInterface* right_state{};
         sdk::FRenderTarget* main_target{};
         sdk::FSceneInterface* scene{};
+        sdk::FRenderTarget* ue59_planar_right_target{};
         uint64_t serial{};
         uint64_t capture_generation{};
         uint64_t d3d11_snapshot_transaction{};
@@ -919,7 +936,8 @@ public:
 
     std::shared_ptr<const NativeStereoFramePacket> get_native_stereo_frame_packet_for_submit(
         int32_t render_frame, uevr::native_frame::Backend backend = uevr::native_frame::Backend::unknown,
-        uevr::native_frame::Ticket* diagnostic_ticket = nullptr) const;
+        uevr::native_frame::Ticket* diagnostic_ticket = nullptr,
+        uevr::openxr_submit_guard::StaleCapture* stale_capture_for_submit_guard = nullptr) const;
     bool ue59_dx11_split_pending(int32_t render_frame) const;
     void note_native_stereo_frame_packet_consumed(uint64_t serial,
         const uevr::ue59_native::dx11::Binding* submitted_dx11_binding = nullptr);
@@ -1256,6 +1274,7 @@ private:
     bool hook_game_viewport_client();
     void attempt_hook_bodycam_scene_viewport_init_rhi();
     void attempt_hook_bodycam_update_pre_exposure();
+    void attempt_hook_ue59_planar_reflections();
     bool setup_view_extensions();
 
     static std::optional<uintptr_t> locate_fake_stereo_rendering_constructor();
@@ -1386,6 +1405,9 @@ private:
 
     // UGameViewportClient
     static void game_viewport_client_draw_hook(sdk::UGameViewportClient*, sdk::FViewport*, sdk::FCanvas*, void*);
+    bool attempt_hook_mib_chase_hud();
+    static void mib_chase_draw_hud_hook(void* hud);
+    static void mib_chase_draw_tile_hook(void* item, sdk::FCanvas* canvas);
 
     // FSceneViewport
     static void update_viewport_rhi_hook(void* viewport, size_t destroyed, size_t new_size_x, size_t new_size_y, size_t new_window_mode, size_t preferred_pixel_format);
@@ -1393,6 +1415,7 @@ private:
         void* render_resource,
         void* rhi_command_list);
     static void bodycam_update_pre_exposure_hook(void* view);
+    static void ue59_planar_reflection_setup_hook(const void* view, const void* proxy, void* uniforms);
 
     std::unique_ptr<ThreadWorker<FRHICommandListImmediate*>> m_slate_thread_worker{std::make_unique<ThreadWorker<FRHICommandListImmediate*>>()};
 
@@ -1417,6 +1440,7 @@ private:
         PairReady,
         Active,
         FailedClosed,
+        RequiresPrimarySingleton,
     };
 
     struct NativeStereoViewMetadata {
@@ -1733,6 +1757,7 @@ private:
     safetyhook::InlineHook m_gameviewportclient_draw_hook{};
     safetyhook::InlineHook m_bodycam_scene_viewport_init_rhi_hook{};
     safetyhook::InlineHook m_bodycam_update_pre_exposure_hook{};
+    safetyhook::InlineHook m_ue59_planar_reflection_setup_hook{};
     safetyhook::InlineHook m_viewport_draw_hook{}; // for AFR
     safetyhook::InlineHook m_render_module_begin_render_viewfamily_hook{};
     std::atomic<bool> m_render_module_begin_render_viewfamily_observed{};
@@ -1752,6 +1777,9 @@ private:
     std::unique_ptr<PointerHook> m_update_viewport_rhi_hook{};
     std::unique_ptr<PointerHook> m_viewport_get_render_target_texture_hook{};
     std::unique_ptr<PointerHook> m_viewport_destructor_hook{};
+    std::unique_ptr<PointerHook> m_mib_chase_draw_tile_hook{};
+    std::unique_ptr<PointerHook> m_mib_chase_draw_hud_hook{};
+    bool m_mib_chase_hud_attempted{};
 
     std::unique_ptr<IXRTrackingSystemHook> m_tracking_system_hook{};
 

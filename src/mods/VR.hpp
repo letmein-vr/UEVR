@@ -32,6 +32,7 @@
 #include "vr/CVarManager.hpp"
 
 #include "Mod.hpp"
+#include "vr/DesktopSpectator.hpp"
 #include "vr/SteamFrameInput.hpp"
 #include "vr/GamepadRecovery.hpp"
 #include "vr/NativeOpenXRAsyncWorker.hpp"
@@ -1233,7 +1234,7 @@ private:
     uevr::steam_frame::DigitalInput read_digital_input(vr::VRActionHandle_t action, vr::VRInputValueHandle_t source) const;
     uevr::steam_frame::AnalogInput read_trigger_axis(vr::VRInputValueHandle_t source) const;
     bool is_native_frame_source(vr::VRInputValueHandle_t source) const;
-    bool is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source) const;
+    bool is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source, bool frame_grips_as_bumpers) const;
     uint8_t gamepad_trigger_value(vr::VRInputValueHandle_t source, uint8_t existing) const;
     void apply_frame_gamepad_input(XINPUT_GAMEPAD& gamepad) const;
     bool is_gamepad_face_action_active(vr::VRActionHandle_t normal, vr::VRActionHandle_t swapped) const;
@@ -1585,6 +1586,7 @@ private:
     const ModToggle::Ptr m_disable_instance_culling{ ModToggle::create(generate_name("DisableInstanceCulling"), true, true) };
     const ModToggle::Ptr m_desktop_fix{ ModToggle::create(generate_name("DesktopRecordingFix_V2"), true) };
     const ModCombo::Ptr m_desktop_mirror_mode{ ModCombo::create(generate_name("DesktopSpectatorViewMode"), s_desktop_mirror_mode_names, DESKTOP_MIRROR_FULL) };
+    const ModCombo::Ptr m_desktop_spectator_eye{ ModCombo::create(generate_name("DesktopSpectatorEye"), {"Auto", "Left", "Right"}) };
     const ModToggle::Ptr m_enable_gui{ ModToggle::create(generate_name("EnableGUI"), true) };
     const ModToggle::Ptr m_enable_depth{ ModToggle::create(generate_name("PassDepthToRuntime"), false, true) };
     std::string m_health_snapshot_text{}, m_health_export_status{};
@@ -1675,6 +1677,7 @@ private:
     const ModSlider::Ptr m_aim_speed{ ModSlider::create(generate_name("AimSpeed"), 0.01f, 25.0f, 15.0f) };
     const ModToggle::Ptr m_dpad_shifting{ ModToggle::create(generate_name("DPadShifting"), true) };
     const ModCombo::Ptr m_dpad_shifting_method{ ModCombo::create(generate_name("DPadShiftingMethod"), s_dpad_method_names, DPadMethod::RIGHT_TOUCH) };
+    ModAtomicToggle m_steam_frame_grips_as_bumpers{generate_name("SteamFrameGripsAsBumpers"), false};
     
     struct DPadGestureState {
         std::recursive_mutex mtx{};
@@ -1964,6 +1967,7 @@ private:
     float get_game_fov_scale(float base_half_fov) const;
     float get_game_fov_dolly_offset() const;
     auto get_desktop_mirror_mode() const { return static_cast<DesktopMirrorMode>(m_desktop_mirror_mode->value()); }
+    auto get_desktop_spectator_eye() const { return uevr::desktop_spectator::eye_from_config(m_desktop_spectator_eye->value()); }
 
 public:
     VR() {
@@ -1977,6 +1981,7 @@ public:
             *m_disable_instance_culling,
             *m_desktop_fix,
             *m_desktop_mirror_mode,
+            *m_desktop_spectator_eye,
             *m_enable_gui,
             *m_enable_depth,
             *m_enable_hitch_diagnostics,
@@ -2017,6 +2022,7 @@ public:
             *m_aim_interp,
             *m_dpad_shifting,
             *m_dpad_shifting_method,
+            m_steam_frame_grips_as_bumpers,
             *m_motion_controls_inactivity_timer,
             *m_joystick_deadzone,
             *m_camera_forward_offset,

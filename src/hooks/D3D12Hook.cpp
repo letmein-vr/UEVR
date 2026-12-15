@@ -3,6 +3,7 @@
 #include <future>
 #include <optional>
 #include <unordered_set>
+#include <intrin.h>
 
 #include <spdlog/spdlog.h>
 #include <wrl/client.h>
@@ -14,6 +15,7 @@
 #include "WindowFilter.hpp"
 #include "Framework.hpp"
 #include "mods/GameSpecific.hpp"
+#include "mods/vr/UE59D3D12PresentState.hpp"
 #include "render/D3D12Diagnostics.hpp"
 #include "render/ShaderOverrideRegistry.hpp"
 
@@ -1007,6 +1009,7 @@ void renderdoc_update_active_pair_on_present(IDXGISwapChain3* swap_chain) {
 } // namespace
 
 HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags) {
+    const uevr::ue59_present_state::PresentCallScope caller{reinterpret_cast<uintptr_t>(_ReturnAddress())};
     renderdoc_update_active_pair_on_present(swap_chain);
 
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
@@ -1015,6 +1018,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interva
 }
 
 HRESULT WINAPI D3D12Hook::present1(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags, DXGI_PRESENT_PARAMETERS* params) {
+    const uevr::ue59_present_state::PresentCallScope caller{0};
     renderdoc_update_active_pair_on_present(swap_chain);
 
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
