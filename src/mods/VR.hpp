@@ -809,6 +809,14 @@ public:
             !is_using_afr();
     }
 
+    bool is_stalker2_debug_swap_eye_rects_enabled() const {
+        return m_stalker2_debug_swap_eye_rects->value();
+    }
+
+    bool is_stalker2_native_stereo_primary_right_eye_enabled() const {
+        return m_stalker2_native_stereo_primary_right_eye->value();
+    }
+
     bool is_native_stereo_fix_same_pass_enabled() const {
         if (should_force_native_stereo_fix_same_pass()) {
             return true;
@@ -1781,6 +1789,11 @@ private:
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
+    // Stalker 2, plain Native Stereo (Native Fix off): construct the right-eye view as eSSP_PRIMARY so the
+    // renderer does not take its SECONDARY-view sharing paths (black distortion, missing sun/GI, reflection artifacts).
+    const ModToggle::Ptr m_stalker2_native_stereo_primary_right_eye{ ModToggle::create(generate_name("Stalker2NativeStereoPrimaryRightEye"), true) };
+    // DIAGNOSTIC (strip later): swap the eyes' x positions in the double-wide target (eyes appear swapped in the HMD).
+    const ModToggle::Ptr m_stalker2_debug_swap_eye_rects{ ModToggle::create(generate_name("Stalker2DebugSwapEyeRects"), false) };
     const ModToggle::Ptr m_native_stereo_fix_texture_array_submit{ ModToggle::create(generate_name("NativeStereoFixTextureArraySubmit"), false) };
     const ModToggle::Ptr m_native_stereo_fix_async_openxr_wait{ ModToggle::create(generate_name("NativeStereoFixAsyncOpenXRWait"), false) };
     const ModToggle::Ptr m_native_openxr_wait_only{ ModToggle::create(generate_name("NativeOpenXRAsyncWaitOnly"), uevr::openxr_wait::default_enabled) };
@@ -2111,6 +2124,8 @@ public:
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,
+            *m_stalker2_native_stereo_primary_right_eye,
+            *m_stalker2_debug_swap_eye_rects,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,
             *m_native_openxr_wait_only,

@@ -5946,7 +5946,7 @@ bool stalker2_uses_ue55_synced_scene_target(bool completed_game_viewport_draw) {
                completed_game_viewport_draw);
 }
 
-bool stalker2_uses_lazy_synced_viewstates() {
+bool stalker2_is_ue554_dx12_runtime() {
     static const bool exact_runtime = []() {
         const auto exe_path = utility::get_module_pathw(utility::get_executable());
         const auto file_version = sdk::get_file_version_info();
@@ -5956,7 +5956,26 @@ bool stalker2_uses_lazy_synced_viewstates() {
             file_version.dwFileVersionMS,
             file_version.dwFileVersionLS);
     }();
-    if (!exact_runtime || g_framework == nullptr || !g_framework->is_dx12()) {
+    return exact_runtime && g_framework != nullptr && g_framework->is_dx12();
+}
+
+// Stalker 2 UE5.5.4, plain Native Stereo (Native Fix off): replay GSCLocalPlayer::PostInitProperties
+// through the same early CalculateStereoProjectionMatrix bootstrap that Native Fix uses. Without it the
+// replay falls back to the LocalPlayer GetViewPoint hook, which first runs after the view extensions are
+// installed; from then on ULocalPlayer::CalcSceneView returned null for both eyes, so
+// UGameViewportClient::Draw never called BeginRenderingViewFamily (black world, HUD only). Starting with
+// Native Fix on takes the early route, and switching to plain Native Stereo afterwards renders correctly.
+bool stalker2_native_stereo_needs_early_localplayer_bootstrap() {
+    if (!stalker2_is_ue554_dx12_runtime()) {
+        return false;
+    }
+
+    const auto vr = VR::get();
+    return vr != nullptr && vr->is_using_native_stereo() && !vr->is_using_afr();
+}
+
+bool stalker2_uses_lazy_synced_viewstates() {
+    if (!stalker2_is_ue554_dx12_runtime()) {
         return false;
     }
 
@@ -24721,6 +24740,20 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor_impl(sdk::FScen
         }
     }
 
+    // Stalker 2 plain Native Stereo: the SECONDARY right eye reuses the left eye's shadow/GI/distortion
+    // work in this renderer (black anomaly distortion, missing sun light/GI, white reflection blotches).
+    // Construct it as PRIMARY like Native Fix's same-pass path; init options are restored afterwards.
+    if (!restore_init_options_after_constructor &&
+        get_effective_stereo_pass() == EStereoscopicPass::eSSP_SECONDARY &&
+        !vr->is_native_stereo_fix_enabled() &&
+        vr->is_stalker2_native_stereo_primary_right_eye_enabled() &&
+        stalker2_native_stereo_needs_early_localplayer_bootstrap())
+    {
+        set_effective_stereo_pass(EStereoscopicPass::eSSP_PRIMARY);
+        restore_init_options_after_constructor = true;
+        SPDLOG_INFO_ONCE("[Stalker2][NativeStereo] Constructing the right eye as PRIMARY (Native Fix off)");
+    }
+
     auto& known_scene_states = g_hook->m_sceneview_data.known_scene_states;
     auto& last_frame_count = g_hook->m_sceneview_data.last_frame_count;
     auto& last_index = g_hook->m_sceneview_data.last_index;
@@ -32052,7 +32085,15 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
     if (!VR::get()->is_native_stereo_fix_enabled() || swgr_ue574_dx12_runtime() ||
         goweday_ue561_dx12_runtime() || sinking_city_2_native_runtime() || ue58_native_linked_runtime() || finch_native_fix_runtime() || abzu_native_fix_requested() ||
         (VR::get()->is_using_native_stereo() && subnautica2_shipping_dx12_runtime() != nullptr)) {
-        *x += *w * true_index;
+        // DIAGNOSTIC (strip later): Stalker 2 plain Native Stereo, put the left eye at x=w and the right eye at x=0.
+        const bool swap_eye_rects =
+            !VR::get()->is_native_stereo_fix_enabled() &&
+            VR::get()->is_stalker2_debug_swap_eye_rects_enabled() &&
+            stalker2_native_stereo_needs_early_localplayer_bootstrap();
+        *x += *w * (swap_eye_rects ? (1 - true_index) : true_index);
+        if (swap_eye_rects) {
+            SPDLOG_INFO_EVERY_N_SEC(10, "[Stalker2][NativeStereo][Diag] Eye rectangles swapped (index {} at x={})", true_index, *x);
+        }
     }
 }
 
@@ -32599,7 +32640,11 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
     // the UE4.25/4.26 layouts below.
     const bool ue425_426_needs_localplayer_bootstrap =
         is_ue_4_25_runtime() || is_ue_4_26_runtime();
-    const bool native_needs_localplayer_bootstrap = vr->is_native_stereo_fix_enabled();
+    const bool native_needs_localplayer_bootstrap =
+        vr->is_native_stereo_fix_enabled() || stalker2_native_stereo_needs_early_localplayer_bootstrap();
+    if (!vr->is_native_stereo_fix_enabled() && native_needs_localplayer_bootstrap) {
+        SPDLOG_INFO_ONCE("[Stalker2][NativeStereo] Using the early LocalPlayer bootstrap with Native Fix off");
+    }
     const bool wants_localplayer_bootstrap =
         wants_ghosting_bootstrap ||
         ue425_426_needs_localplayer_bootstrap ||

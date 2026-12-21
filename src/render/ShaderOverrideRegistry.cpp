@@ -626,6 +626,13 @@ void ShaderOverrideRegistry::on_present(Framework&) {
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
     m_frame.fetch_add(1, std::memory_order_relaxed);
 
+    if (const auto dump_frame = m_frame.load(std::memory_order_relaxed);
+        !m_dump_dir_checked || m_dump_capturing.load(std::memory_order_relaxed) ||
+        (m_dump_tracking.load(std::memory_order_relaxed) && dump_frame - m_dump_last_poll_frame >= 30)) {
+        std::scoped_lock dump_lock{m_mutex};
+        poll_shader_dump_locked();
+    }
+
     const auto full_tracking_active = should_track_d3d11_shaders() || should_track_d3d12_pipelines();
     const auto reload_interval = full_tracking_active ? AUTO_RELOAD_INTERVAL : IDLE_AUTO_RELOAD_INTERVAL;
     const auto reload_interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(reload_interval).count();
@@ -665,12 +672,126 @@ bool ShaderOverrideRegistry::should_track_d3d11_shaders() const {
 bool ShaderOverrideRegistry::should_track_d3d12_pipelines() const {
     return m_has_active_d3d12_overrides.load(std::memory_order_relaxed) ||
         m_inspector_tracking_enabled.load(std::memory_order_relaxed) ||
+        m_dump_tracking.load(std::memory_order_relaxed) ||
         m_capture_next_d3d12_change_hot_path.load(std::memory_order_relaxed);
 }
 
 bool ShaderOverrideRegistry::should_collect_d3d12_inspector_data() const {
     return m_inspector_tracking_enabled.load(std::memory_order_relaxed) ||
+        m_dump_capturing.load(std::memory_order_relaxed) ||
         m_capture_next_d3d12_change_hot_path.load(std::memory_order_relaxed);
+}
+
+void ShaderOverrideRegistry::poll_shader_dump_locked() {
+    const auto frame = m_frame.load(std::memory_order_relaxed);
+    m_dump_last_poll_frame = frame;
+    std::error_code ec{};
+    const auto dir = Framework::get_persistent_dir() / "shader_dump";
+
+    if (!m_dump_dir_checked) {
+        m_dump_dir_checked = true;
+        if (std::filesystem::is_directory(dir, ec)) {
+            m_dump_tracking.store(true, std::memory_order_relaxed);
+            spdlog::info("[ShaderDump] {} exists: tracking every D3D12 pipeline state created from now on", dir.string());
+        }
+    }
+
+    if (!m_dump_tracking.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    if (m_dump_capturing.load(std::memory_order_relaxed)) {
+        if (frame < m_dump_end_frame) {
+            return;
+        }
+
+        m_dump_capturing.store(false, std::memory_order_relaxed);
+        std::ofstream out{dir / (m_dump_tag + ".txt"), std::ios::trunc};
+        out << "untracked_binds " << m_dump_untracked_binds << "\n";
+        out << "tracked_psos " << m_d3d12_graphics_pso_records.size() << "\n";
+        for (const auto& [pair, count] : m_dump_pair_counts) {
+            out << pair << ' ' << count << "\n";
+        }
+        spdlog::info("[ShaderDump] Capture '{}' done: {} shader pairs, {} binds of pipeline states created before injection",
+            m_dump_tag, m_dump_pair_counts.size(), m_dump_untracked_binds);
+        return;
+    }
+
+    const auto request = dir / "capture.txt";
+    if (!std::filesystem::exists(request, ec)) {
+        return;
+    }
+
+    std::string tag{};
+    {
+        std::ifstream in{request};
+        std::getline(in, tag);
+    }
+    std::filesystem::remove(request, ec);
+    tag.erase(std::remove_if(tag.begin(), tag.end(), [](unsigned char c) { return !std::isalnum(c) && c != '_' && c != '-'; }), tag.end());
+    if (tag.empty()) {
+        tag = "capture";
+    }
+
+    m_dump_tag = tag;
+    m_dump_pair_counts.clear();
+    m_dump_untracked_binds = 0;
+    m_dump_end_frame = frame + 90;
+    m_dump_capturing.store(true, std::memory_order_relaxed);
+    spdlog::info("[ShaderDump] Capture '{}' started", m_dump_tag);
+}
+
+void ShaderOverrideRegistry::note_shader_dump_bind_locked(ID3D12PipelineState* pipeline_state) {
+    if (pipeline_state == nullptr) {
+        return;
+    }
+
+    const auto it = m_d3d12_graphics_pso_records.find(reinterpret_cast<uintptr_t>(pipeline_state));
+    if (it == m_d3d12_graphics_pso_records.end()) {
+        ++m_dump_untracked_binds;
+        return;
+    }
+
+    const auto& record = it->second;
+    if (record.pixel_hash.empty()) {
+        // Compute pipeline states (Lumen and other compute passes) arrive as pipeline streams.
+        const auto& cs = record.owned_stream.compute_shader;
+        if (cs.empty()) {
+            return;
+        }
+
+        const auto cs_hash = hash_shader_bytecode(cs.data(), cs.size());
+        ++m_dump_pair_counts["cs " + cs_hash];
+        if (!m_dump_written.contains("cs" + cs_hash)) {
+            m_dump_written["cs" + cs_hash] = true;
+            const auto cs_path = Framework::get_persistent_dir() / "shader_dump" / ("cs_" + cs_hash + ".bin");
+            std::error_code cs_ec{};
+            if (!std::filesystem::exists(cs_path, cs_ec)) {
+                std::ofstream out{cs_path, std::ios::binary | std::ios::trunc};
+                out.write(reinterpret_cast<const char*>(cs.data()), static_cast<std::streamsize>(cs.size()));
+            }
+        }
+        return;
+    }
+
+    ++m_dump_pair_counts[record.pixel_hash + " " + record.vertex_hash];
+
+    if (m_dump_written.contains(record.pixel_hash)) {
+        return;
+    }
+
+    m_dump_written[record.pixel_hash] = true;
+    const auto& bytes = record.is_pipeline_stream ? record.owned_stream.pixel_shader : record.owned_desc.pixel_shader;
+    if (bytes.empty()) {
+        return;
+    }
+
+    const auto path = Framework::get_persistent_dir() / "shader_dump" / ("ps_" + record.pixel_hash + ".bin");
+    std::error_code ec{};
+    if (!std::filesystem::exists(path, ec)) {
+        std::ofstream out{path, std::ios::binary | std::ios::trunc};
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
 }
 
 void ShaderOverrideRegistry::request_reload() {
@@ -1084,7 +1205,8 @@ void ShaderOverrideRegistry::register_d3d12_graphics_pipeline_state_creation(
     auto record_it = m_d3d12_graphics_pso_records.find(pipeline_state_key);
     if (record_it == m_d3d12_graphics_pso_records.end()) {
         if (m_d3d12_graphics_pso_records.size() >= MAX_TRACKED_D3D12_PIPELINE_STATES &&
-            !m_has_active_d3d12_overrides.load(std::memory_order_relaxed)) {
+            !m_has_active_d3d12_overrides.load(std::memory_order_relaxed) &&
+            !m_dump_tracking.load(std::memory_order_relaxed)) {
             return;
         }
         record_it = m_d3d12_graphics_pso_records.try_emplace(pipeline_state_key).first;
@@ -1173,7 +1295,8 @@ void ShaderOverrideRegistry::register_d3d12_pipeline_state_stream_creation(
     auto record_it = m_d3d12_graphics_pso_records.find(pipeline_state_key);
     if (record_it == m_d3d12_graphics_pso_records.end()) {
         if (m_d3d12_graphics_pso_records.size() >= MAX_TRACKED_D3D12_PIPELINE_STATES &&
-            !m_has_active_d3d12_overrides.load(std::memory_order_relaxed)) {
+            !m_has_active_d3d12_overrides.load(std::memory_order_relaxed) &&
+            !m_dump_tracking.load(std::memory_order_relaxed)) {
             return;
         }
         record_it = m_d3d12_graphics_pso_records.try_emplace(pipeline_state_key).first;
@@ -1254,6 +1377,14 @@ void ShaderOverrideRegistry::note_d3d12_pipeline_state_bound(ID3D12PipelineState
     }
 
     std::scoped_lock _{m_mutex};
+
+    if (m_dump_capturing.load(std::memory_order_relaxed)) {
+        note_shader_dump_bind_locked(original_pipeline_state);
+        if (!m_inspector_tracking_enabled.load(std::memory_order_relaxed) &&
+            !m_capture_next_d3d12_change_hot_path.load(std::memory_order_relaxed)) {
+            return;
+        }
+    }
 
     auto fill_info = [this, original_pipeline_state, bound_pipeline_state](Stage stage) {
         BoundShaderInfo info{};

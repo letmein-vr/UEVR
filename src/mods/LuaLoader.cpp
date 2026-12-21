@@ -19,11 +19,14 @@
 #include <utility/Module.hpp>
 
 namespace {
-// Borderlands 4 only: hold the new state's ScriptContext lock while its scripts load (see reset_scripts).
+// Borderlands 4 and Stalker 2: hold the new state's ScriptContext lock while its scripts load (see reset_scripts).
+// Stalker 2 (2026-10-18, 2026-12-21): on_xinput_get_state ran gamepad.lua on the XInput thread while Entry.lua was
+// still loading -> AV inside the Lua VM, then "attempt to call a boolean value (metamethod 'index')".
 bool borderlands4_locks_lua_state_during_load() {
     static const bool result = []() {
         const auto exe_path = utility::get_module_pathw(utility::get_executable());
-        return exe_path && uevr::games::is_borderlands4_executable_path(*exe_path);
+        return exe_path && (uevr::games::is_borderlands4_executable_path(*exe_path) ||
+            uevr::games::is_stalker2_executable_path(*exe_path));
     }();
 
     return result;

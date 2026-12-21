@@ -335,5 +335,20 @@ private:
     std::atomic_bool m_has_active_d3d12_overrides{false};
     std::atomic_bool m_inspector_tracking_enabled{false};
     std::atomic_bool m_capture_next_d3d12_change_hot_path{false};
+
+    // Shader dump (diagnostic): active when <profile>/shader_dump exists. Writing <profile>/shader_dump/capture.txt
+    // (content = a tag) records every PSO bound for the next frames: <tag>.txt lists "ps_hash vs_hash binds", and each
+    // pixel shader's bytecode is written once as ps_<hash>.bin.
+    void poll_shader_dump_locked();
+    void note_shader_dump_bind_locked(ID3D12PipelineState* pipeline_state);
+    std::atomic_bool m_dump_tracking{false};
+    std::atomic_bool m_dump_capturing{false};
+    bool m_dump_dir_checked{};
+    uint64_t m_dump_last_poll_frame{};
+    uint64_t m_dump_end_frame{};
+    uint64_t m_dump_untracked_binds{};
+    std::string m_dump_tag{};
+    std::unordered_map<std::string, uint64_t> m_dump_pair_counts{};
+    std::unordered_map<std::string, bool> m_dump_written{};
 };
 } // namespace render

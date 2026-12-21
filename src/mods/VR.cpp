@@ -9693,6 +9693,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
             m_native_stereo_fix_preserve_secondary_pass->draw("Preserve Secondary Pass on UE5.5+");
             if (stalker2_native_fix_requires_same_pass_cached()) {
+                m_stalker2_native_stereo_primary_right_eye->draw("Stalker 2: Right Eye as PRIMARY (Native Fix off)");
+                ImGui::TextWrapped("Plain Native Stereo only. Builds the right-eye view as PRIMARY so it does not reuse the left eye's shadow/GI/distortion work.");
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");
                 ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix and OpenXR double-wide only. Requires a validated render/RHI transaction; otherwise retains the existing path. Owned pair reuse is bounded to three frames/100 ms and costs additional GPU memory/bandwidth.");
                 m_stalker2_sharpen_priority->draw("Experimental Stalker 2 Sharpening Priority");

@@ -231,6 +231,7 @@ render::ShaderCompileResult compile_with_dxc(const render::ShaderCompileRequest&
 
     std::vector<std::wstring> arg_storage{};
     std::vector<LPCWSTR> args{};
+    arg_storage.reserve(32); // args keeps c_str() pointers: a reallocation moved the short strings and left them dangling ("invalid profile")
     auto push_arg = [&](std::wstring value) {
         arg_storage.emplace_back(std::move(value));
         args.emplace_back(arg_storage.back().c_str());
