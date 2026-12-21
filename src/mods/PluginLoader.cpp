@@ -1004,7 +1004,7 @@ void variable_set(UEVR_IConsoleVariableHandle var, const wchar_t* value) {
         return;
     }
 
-    ((sdk::IConsoleVariable*)var)->Set(value);
+    ((sdk::IConsoleVariable*)var)->Set(value, CVarManager::get_external_set_by_flags());
 }
 
 void variable_set_ex(UEVR_IConsoleVariableHandle var, const wchar_t* value, unsigned int flags) {

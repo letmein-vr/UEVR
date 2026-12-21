@@ -6218,6 +6218,61 @@ void install() {
 }
 } // namespace stalker2_hair_stereo
 
+// Avowed plain Native Stereo (Native Fix off): the right eye was black (or stale tiles with
+// r.PostProcessing.PropagateAlpha 0). Obsidian's item outline pass (PostProcessItemOutline.usf) copies
+// scene colour into a new uncleared target at the raw dispatch id and only where
+// id.xy < View.ViewSizeAndInvSize.xy. It ignores ViewRect.Min, so the right eye's half (x >= eye width)
+// is never written and every later pass reads whatever memory was there. Native Fix renders the right
+// eye at x = 0 and is unaffected. The shader cannot address the second eye, so skip the pass for this
+// mode: AddPostProcessingPasses caches the show flag (family+0x3A bit 2) in a local, cleared here.
+namespace avowed_item_outline {
+// test byte [View+0x239C],1 / jz / mov al,[rbp+0x3A] / and al,4 / shr al,2 / mov [rsp+?],eax
+constexpr std::string_view gate_signature{
+    "F6 81 9C 23 00 00 01 0F 84 ? ? ? ? 8A 45 3A 24 04 C0 E8 02 89 84 24 ? ? ? ?"};
+constexpr size_t gate_store_offset = 21;
+
+safetyhook::MidHook g_gate_hook{};
+std::atomic_bool g_install_attempted{false};
+
+bool is_plain_native_stereo() {
+    const auto& vr = VR::get();
+    return vr != nullptr && vr->is_using_native_stereo() && !vr->is_native_stereo_fix_enabled();
+}
+
+void on_gate(safetyhook::Context& context) {
+    if (is_plain_native_stereo() && VR::get()->is_hmd_active()) {
+        context.rax &= ~static_cast<uintptr_t>(0xFF);
+        SPDLOG_INFO_ONCE("[Avowed][NativeStereo] Skipping the item outline pass (it cannot write the right eye)");
+    }
+}
+
+void install() {
+    if (g_install_attempted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const auto executable = utility::get_executable();
+    const auto module_size = utility::get_module_size(executable).value_or(0);
+    const auto gate = module_size != 0
+        ? stalker2_hair_stereo::scan_unique(reinterpret_cast<uintptr_t>(executable), module_size, gate_signature)
+        : std::nullopt;
+
+    if (!gate) {
+        SPDLOG_WARN("[Avowed][NativeStereo] Item outline gate signature not found or not unique; the right eye may be black without Native Fix");
+        return;
+    }
+
+    g_gate_hook = safetyhook::create_mid(reinterpret_cast<void*>(*gate + gate_store_offset), &on_gate);
+
+    if (!g_gate_hook) {
+        SPDLOG_ERROR("[Avowed][NativeStereo] Failed to hook the item outline gate at {:x}", *gate + gate_store_offset);
+        return;
+    }
+
+    SPDLOG_INFO("[Avowed][NativeStereo] Hooked the item outline gate at {:x}", *gate + gate_store_offset);
+}
+} // namespace avowed_item_outline
+
 bool stalker2_uses_lazy_synced_viewstates() {
     if (!stalker2_is_ue554_dx12_runtime()) {
         return false;
@@ -24997,6 +25052,10 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor_impl(sdk::FScen
         restore_init_options_after_constructor = true;
         SPDLOG_INFO_ONCE("[Stalker2][NativeStereo] Constructing the right eye as PRIMARY (Native Fix off)");
         stalker2_hair_stereo::install();
+    }
+
+    if (avowed_is_current_game() && avowed_item_outline::is_plain_native_stereo()) {
+        avowed_item_outline::install();
     }
 
     auto& known_scene_states = g_hook->m_sceneview_data.known_scene_states;

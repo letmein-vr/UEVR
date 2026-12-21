@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <atomic>
 #include <cstdint>
@@ -50,6 +51,9 @@ public:
     uint64_t diagnostic_snapshot_revision() const { return m_diagnostic_snapshot_revision.load(std::memory_order_acquire); }
     static void record_global_change(std::wstring_view name, std::wstring_view value, std::string_view source);
     static void record_global_command(std::string_view command, std::string_view source);
+
+    // SetBy priority for writes the user makes outside the cvar list (UEVR console box, Lua, plugins).
+    static uint32_t get_external_set_by_flags();
 
     bool is_hzbo_frozen_and_enabled() const {
         if (m_hzbo == nullptr) {
@@ -149,6 +153,7 @@ public:
     protected:
         void queue_existing_priority_action(const uevr::cvar_diagnostics::WriteObservation& edit);
         bool update_satisfactory_interface(sdk::IConsoleVariable*& variable);
+        bool update_avowed_interface(sdk::IConsoleVariable*& variable);
         uint64_t begin_ui_write(double requested);
         void finish_ui_write(uint64_t request_id, bool callable);
         void load_internal(const std::string& filename, bool set_defaults);
@@ -186,6 +191,8 @@ public:
         uint32_t m_unheld_freeze_sets{0};
         bool m_set_by_escalated{false};
         uevr::satisfactory::ConsoleRetry m_satisfactory_interface_retry{};
+        std::chrono::steady_clock::time_point m_next_avowed_lookup{};
+        bool m_avowed_missing{false};
         mutable std::mutex m_write_observation_mutex{};
         uevr::cvar_diagnostics::WriteObservation m_write_observation{};
         PriorityAction m_priority_action{};
@@ -251,6 +258,7 @@ public:
 
 private:
     void refresh_frozen_cvar_state();
+    void update_avowed_native_stereo_shadows();
     void process_diagnostics();
 
     static inline std::atomic_bool s_pending_ui_readbacks{false};
@@ -297,6 +305,10 @@ private:
     int m_aphelion_framegen_runtime_cvar_attempts{0};
     bool m_windrose_shadow_runtime_cvars_done{false};
     int m_windrose_shadow_runtime_cvar_attempts{0};
+    // Shadow cvar values to restore when plain Native Stereo ends (Avowed), in the order of the table
+    // in update_avowed_native_stereo_shadows().
+    std::array<std::optional<int>, 3> m_avowed_shadow_restore{};
+    std::chrono::steady_clock::time_point m_next_avowed_shadow_lookup{};
 
     static inline std::mutex s_change_mutex{};
     static inline std::atomic_uint64_t s_change_counter{};

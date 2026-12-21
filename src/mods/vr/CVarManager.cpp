@@ -215,10 +215,10 @@ bool is_windrose_ue56_dx12_current_game_for_cvars() {
 // SetByConsole (0x0E000000) is what the in-game console uses and outranks everything.
 constexpr uint32_t SET_BY_DEFAULT = 0x08000000;
 constexpr uint32_t SET_BY_CONSOLE_UE55 = 0x0E000000;
-// Avowed (UE 5.3, the enum without the 5.4+ entries): 0x08000000 is SetByCommandline and
-// SetByConsole is 0x0A000000. The game applies r.ScreenPercentage at Console priority, so the
-// cvar's Set (vtable 16) rejects every lower-priority write and the value stays frozen.
-constexpr uint32_t SET_BY_CONSOLE_UE53 = 0x0A000000;
+// Avowed (UE 5.3): SetByConsole is 0x0B000000, measured on the live game (UEngine::Exec leaves that
+// priority on the cvar). The game applies r.ScreenPercentage at 0x0A000000, so the cvar's Set
+// (vtable 16) rejects every lower-priority write and an equal one only holds until the game's next.
+constexpr uint32_t SET_BY_CONSOLE_UE53 = 0x0B000000;
 
 bool supports_ue55_console_set_by() {
     static const bool result = []() {
@@ -253,6 +253,11 @@ std::optional<uint32_t> console_set_by_flags() {
     }
 
     return std::nullopt;
+}
+
+sdk::IConsoleVariable* find_avowed_console_variable(const std::wstring& name) {
+    const auto console_manager = sdk::FConsoleManager::get();
+    return console_manager != nullptr ? (sdk::IConsoleVariable*)console_manager->find(name) : nullptr;
 }
 
 bool propagate_alpha_allows_tonemapper_value() {
@@ -1089,6 +1094,8 @@ void CVarManager::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
         m_windrose_shadow_runtime_cvar_attempts = 0;
     }
 
+    update_avowed_native_stereo_shadows();
+
     if (!m_ue51_fsr3_runtime_cvars_done) {
         ++m_ue51_fsr3_runtime_cvar_attempts;
 
@@ -1434,7 +1441,7 @@ void CVarManager::display_console() {
                         auto var = (sdk::IConsoleVariable*)object;
                         
                         GameThreadWorker::get().enqueue([var, value = utility::widen(args[1])]() {
-                            var->Set(value.c_str());
+                            var->Set(value.c_str(), CVarManager::get_external_set_by_flags());
                         });
                     } else if (object != nullptr && is_command) {
                         auto command = (sdk::IConsoleCommand*)object;
@@ -1792,10 +1799,115 @@ bool CVarManager::CVar::update_satisfactory_interface(sdk::IConsoleVariable*& va
     return true;
 }
 
+// Avowed: use the registered console object for every cvar. The string/global scan below resolves wrong
+// storage in this clang build: null for r.Tonemapper.Sharpen and r.TonemapperGamma (saved values never
+// applied), nothing for r.AllowOcclusionQueries, an unrelated global for r.DefaultFeature.AntiAliasing
+// (not in this game), and r.VolumetricCloud.StepSizeOnZeroConservativeDensity for r.VolumetricCloud.
+bool CVarManager::CVar::update_avowed_interface(sdk::IConsoleVariable*& variable) {
+    if (!is_avowed_cvar_target()) {
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+
+    if (variable != nullptr || m_avowed_missing || now < m_next_avowed_lookup) {
+        return true;
+    }
+
+    m_next_avowed_lookup = now + std::chrono::seconds(5);
+
+    // Only a missing console manager is worth retrying. A miss walks the whole registry, including dead
+    // entries whose keys fault (caught in find()), and these are engine cvars registered at startup.
+    if (sdk::FConsoleManager::get() == nullptr) {
+        return true;
+    }
+
+    variable = find_avowed_console_variable(m_name);
+
+    if (variable != nullptr) {
+        SPDLOG_INFO("[Avowed][CVar] {} -> {:x} (console manager)", utility::narrow(m_name), (uintptr_t)variable);
+    } else {
+        m_avowed_missing = true;
+        SPDLOG_WARN("[Avowed][CVar] {} is not registered by this game", utility::narrow(m_name));
+    }
+
+    return true;
+}
+
+uint32_t CVarManager::get_external_set_by_flags() {
+    return is_avowed_cvar_target() ? SET_BY_CONSOLE_UE53 : SET_BY_DEFAULT;
+}
+
+// Avowed plain Native Stereo (Native Fix off): the left eye loses shadows (the sun/moon included) and
+// both eyes can show blocky light patches. xaero confirmed 2026-12-21 that both eyes match with these
+// three off; they were not separated, one-pass alone did not fix it.
+// - FilterPass.Directional / .Local: Obsidian's temporal virtual shadow map filter (OEIShadowFilter.usf).
+//   How it loses the first view is not proven.
+// - OnePassProjection: keeps a single pruned light grid per renderer, so the last view's grid is used for
+//   both eyes (stock engine limitation, confirmed on The Outer Worlds 2).
+// Native Fix renders one view per family and keeps all three.
+void CVarManager::update_avowed_native_stereo_shadows() {
+    if (!is_avowed_cvar_target()) {
+        return;
+    }
+
+    static constexpr std::array names{
+        L"r.Shadow.Virtual.FilterPass.Directional",
+        L"r.Shadow.Virtual.FilterPass.Local",
+        L"r.Shadow.Virtual.OnePassProjection",
+    };
+    static_assert(names.size() == std::tuple_size_v<decltype(m_avowed_shadow_restore)>);
+
+    const auto& vr = VR::get();
+    const bool plain_native_stereo = vr != nullptr && vr->is_using_native_stereo() && !vr->is_native_stereo_fix_enabled();
+
+    // Only act on the transition, so a value the user sets by hand afterwards stays.
+    const bool pending = std::any_of(m_avowed_shadow_restore.begin(), m_avowed_shadow_restore.end(),
+        [&](const auto& restore) { return restore.has_value() != plain_native_stereo; });
+    const auto now = std::chrono::steady_clock::now();
+
+    if (!pending || now < m_next_avowed_shadow_lookup) {
+        return;
+    }
+
+    m_next_avowed_shadow_lookup = now + std::chrono::seconds(1);
+
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto& restore = m_avowed_shadow_restore[i];
+
+        if (restore.has_value() == plain_native_stereo) {
+            continue;
+        }
+
+        auto* variable = find_avowed_console_variable(names[i]);
+
+        if (variable == nullptr) {
+            continue;
+        }
+
+        const auto before = variable->GetInt();
+        const auto target = plain_native_stereo ? 0 : *restore;
+
+        if (before != target && !variable->Set(std::to_wstring(target).c_str(), SET_BY_CONSOLE_UE53)) {
+            continue;
+        }
+
+        if (plain_native_stereo) {
+            restore = before;
+        } else {
+            restore.reset();
+        }
+
+        SPDLOG_INFO("[Avowed][NativeStereo] {} {} -> {} (Native Fix {})", utility::narrow(names[i]), before,
+            variable->GetInt(), plain_native_stereo ? "off" : "on or another rendering method");
+    }
+}
+
 void CVarManager::CVarStandard::update() {
     ZoneScopedN(__FUNCTION__);
 
     if (m_cvar == nullptr && m_interface_cvar == nullptr) {
+        if (update_avowed_interface(m_interface_cvar)) { return; }
         if (update_satisfactory_interface(m_interface_cvar)) { return; }
         if (is_stalker2_ue55_current_game_for_cvars() || sdk::should_use_ue57_console_manager_interface()) {
             m_interface_fallback_attempted = true;
@@ -2060,6 +2172,7 @@ void CVarManager::CVarData::update() {
     ZoneScopedN(__FUNCTION__);
 
     if (!m_cvar_data && m_interface_cvar == nullptr) {
+        if (update_avowed_interface(m_interface_cvar)) { return; }
         if (update_satisfactory_interface(m_interface_cvar)) { return; }
         if (is_stalker2_ue55_current_game_for_cvars() || sdk::should_use_ue57_console_manager_interface()) {
             m_interface_fallback_attempted = true;
