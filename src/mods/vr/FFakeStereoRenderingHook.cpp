@@ -46,6 +46,7 @@
 #include <sdk/DiscoveryMemory.hpp>
 #include <sdk/GearsEDayDiscovery.hpp>
 #include <sdk/TheSinkingCity2Native.hpp>
+#include "Stalker2RainWetnessShader.hpp"
 #include "UE58NativeFix.hpp"
 #include "UE59NativeFix.hpp"
 #include "UE59PlanarReflection.hpp"
@@ -5987,9 +5988,12 @@ bool stalker2_native_stereo_needs_early_localplayer_bootstrap() {
 namespace stalker2_hair_stereo {
 constexpr size_t view_info_size = 0xE4E0;
 constexpr size_t view_stereo_pass_offset = 0x16E0;
-constexpr size_t view_rect_min_offset = 0x2A50;
-constexpr size_t macro_group_data_size = 0x78;
-constexpr size_t macro_group_screen_rect_offset = 0x58;
+constexpr size_t view_family_offset = 0x8;
+constexpr size_t view_hair_strands_elements_offset = 0x35F8; // TArray<FMeshBatchAndRelevance> HairStrandsMeshElements
+constexpr size_t view_hair_cards_elements_offset = 0x3608;   // TArray<FMeshBatchAndRelevance> HairCardsMeshElements
+constexpr size_t view_macro_groups_offset = 0xCC40;          // HairStrandsViewData.MacroGroupDatas
+constexpr size_t mesh_heap_elements_offset = 0xB0;           // FMeshBatch::Elements: inline at +0, or on the heap
+constexpr size_t mesh_element_hair_data_offset = 0x40;       // FMeshBatchElement -> FHairGroupPublicData
 
 // RenderHairPrePass: Views[1].HairStrandsViewData = Views[0].HairStrandsViewData (the SECONDARY branch).
 constexpr std::string_view prepass_copy_signature{
@@ -5999,16 +6003,37 @@ constexpr std::string_view prepass_stereo_eye_check{"41 83 BF E0 16 00 00 00 0F 
 constexpr std::string_view prepass_prologue{
     "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 78 4C 89 4C 24 48 48 8B 05 ? ? ? ? 48 31 E0 48 89 44 24 70 49 63 40 08"};
 constexpr size_t prepass_max_extent = 0x400;
+// From the copy: RenderHairStrandsDeepShadows(GraphBuilder, Scene, View, InstanceCullingManager) for View 1.
+constexpr size_t prepass_deep_shadows_call_offset = 0x27;
+constexpr std::string_view prepass_deep_shadows_call{"48 89 D9 48 89 F2 4D 89 F8 4C 8B 4C 24 48 E8"};
+constexpr size_t prepass_deep_shadows_args_offset = 0x19;
+// The same call for View 0: mov rcx, rbx; mov rdx, rdi; mov r8, r15; mov r9, rsi; call
+constexpr std::string_view prepass_deep_shadows_first_call{"48 89 D9 48 89 FA 4D 89 F8 49 89 F1 E8"};
 
 // ComputeVisibleHairStrandsMacroGroupsRect(View, ViewRect, MacroGroupDatas), FIntRect returned by pointer.
 constexpr std::string_view rect_signature{
     "41 56 56 57 55 53 48 89 C8 83 3D ? ? ? ? 00 0F 8E ? ? ? ? 49 63 49 08 48 85 C9 0F 84 ? ? ? ? 49 8B 31 48 6B F9 78"};
-constexpr size_t rect_optim_cmp_offset = 9;  // cmp dword ptr [rip+disp32], 0 (GHairVisibilityRectOptimEnable)
 constexpr size_t rect_secondary_check_offset = 0x8B;
 constexpr std::string_view rect_secondary_check{"83 BA E0 16 00 00 02"};
 constexpr size_t rect_view_rect_min_offset = 0xCE;
 constexpr std::string_view rect_view_rect_min_read{"8B B2 50 2A 00 00"};
 constexpr size_t rect_code_extent = 0xE0;
+
+// CreateHairStrandsBookmarkParameters(Scene, View, Out, bComputeVisibleInstances), called for Views[0] only.
+constexpr std::string_view visible_signature{
+    "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 4C 89 C6 48 89 D3 48 89 CF 45 84 C9 0F 85"};
+constexpr size_t visible_code_extent = 0x240;
+struct CodeCheck {
+    size_t offset;
+    std::string_view bytes;
+};
+constexpr std::array<CodeCheck, 5> visible_checks{{
+    {0xFF, "8B 93 00 36 00 00"},     // View.HairStrandsMeshElements.Num()
+    {0x122, "8B 93 10 36 00 00"},    // View.HairCardsMeshElements.Num()
+    {0x145, "4C 8B 83 08 36 00 00"}, // View.HairCardsMeshElements.GetData()
+    {0x1B5, "49 83 C5 18"},          // sizeof(FMeshBatchAndRelevance)
+    {0x1C4, "4C 8B 83 F8 35 00 00"}, // View.HairStrandsMeshElements.GetData()
+}};
 
 struct IntRect {
     int32_t min_x;
@@ -6023,11 +6048,61 @@ struct ViewInfoArray {
     int32_t max;
 };
 
+struct MeshBatchAndRelevance {
+    const void* mesh;
+    const void* primitive_scene_proxy;
+    uint64_t flags;
+};
+static_assert(sizeof(MeshBatchAndRelevance) == 0x18);
+
+struct MeshElementArray {
+    MeshBatchAndRelevance* data;
+    int32_t num;
+    int32_t max;
+};
+
+// FHairStrandsMacroGroupData::PrimitiveInfo
+struct PrimitiveInfo {
+    const void* mesh;
+    const void* primitive_scene_proxy;
+    uint32_t material_id;
+    uint32_t resource_id;
+    uint32_t group_index;
+    uint32_t flags;
+    const void* hair_data;
+};
+static_assert(sizeof(PrimitiveInfo) == 0x28);
+
+struct MacroGroup {
+    uint8_t deep_shadow_datas[0x10];
+    PrimitiveInfo* primitives;
+    int32_t num_primitives;
+    int32_t max_primitives;
+    uint8_t bounds[0x38];
+    IntRect screen_rect;
+    uint8_t ids[0x10];
+};
+static_assert(sizeof(MacroGroup) == 0x78);
+
+struct MacroGroupArray {
+    MacroGroup* data;
+    int32_t num;
+    int32_t max;
+};
+
+// What each eye really sees, while RenderHairPrePass runs for a native stereo pair.
+struct EyeElements {
+    const uint8_t* view[2]{};
+    MeshElementArray elements[2]{};
+};
+thread_local EyeElements g_eye_elements{};
+
 safetyhook::InlineHook g_prepass_hook{};
+safetyhook::InlineHook g_deep_shadows_hook{};
 safetyhook::InlineHook g_rect_hook{};
+safetyhook::InlineHook g_visible_hook{};
 std::atomic_bool g_install_attempted{false};
 std::atomic<uintptr_t> g_shared_right_view{0};
-const int32_t* g_rect_optim_enable{nullptr};
 
 bool is_active() {
     const auto vr = VR::get();
@@ -6040,18 +6115,190 @@ int32_t* stereo_pass(uint8_t* view) {
     return reinterpret_cast<int32_t*>(view + view_stereo_pass_offset);
 }
 
+// The hair of both eyes comes from the left view's visible lists. Each eye is culled on its own here, so a
+// head outside the left eye's frustum (or occluded for it) is missing from them and went bald in the right
+// eye while plainly visible there. While alive, the left view's list also holds what only the right eye sees.
+// The array header is swapped, not grown: the engine's allocation is never touched. Readers copy the mesh
+// pointers (owned by the frame's collector), not the list.
+class ScopedBothEyesElements {
+public:
+    ScopedBothEyesElements(uint8_t* left, uint8_t* right, size_t array_offset)
+        : m_array{reinterpret_cast<MeshElementArray*>(left + array_offset)}
+        , m_original{*m_array}
+    {
+        const auto& other = *reinterpret_cast<const MeshElementArray*>(right + array_offset);
+
+        if (!is_valid(m_original) || !is_valid(other) || other.num == 0) {
+            return;
+        }
+
+        for (int32_t i = 0; i < other.num; ++i) {
+            const auto& element = other.data[i];
+
+            // Visibility is per primitive: a proxy the left eye sees already has all its hair groups listed.
+            const auto in_left = std::any_of(m_original.data, m_original.data + m_original.num, [&](const auto& e) {
+                return e.primitive_scene_proxy == element.primitive_scene_proxy;
+            });
+
+            if (in_left || element.mesh == nullptr || element.primitive_scene_proxy == nullptr) {
+                continue;
+            }
+
+            if (m_merged.empty()) {
+                m_merged.reserve(static_cast<size_t>(m_original.num) + other.num);
+                m_merged.assign(m_original.data, m_original.data + m_original.num);
+            }
+
+            m_merged.push_back(element);
+        }
+
+        if (!m_merged.empty()) {
+            const auto count = static_cast<int32_t>(m_merged.size());
+            *m_array = MeshElementArray{m_merged.data(), count, count};
+        }
+    }
+
+    ~ScopedBothEyesElements() {
+        if (!m_merged.empty()) {
+            *m_array = m_original;
+        }
+    }
+
+    ScopedBothEyesElements(const ScopedBothEyesElements&) = delete;
+    ScopedBothEyesElements& operator=(const ScopedBothEyesElements&) = delete;
+
+    size_t added() const {
+        return m_merged.empty() ? 0 : m_merged.size() - static_cast<size_t>(m_original.num);
+    }
+
+private:
+    static bool is_valid(const MeshElementArray& array) {
+        return array.num >= 0 && array.num <= array.max && array.num <= 0x10000 && (array.num == 0 || array.data != nullptr);
+    }
+
+    MeshElementArray* m_array;
+    MeshElementArray m_original;
+    std::vector<MeshBatchAndRelevance> m_merged{};
+};
+
+const void* hair_data_of(const void* mesh) {
+    const auto* elements = static_cast<const uint8_t*>(mesh);
+    if (const auto* const heap = *reinterpret_cast<const uint8_t* const*>(elements + mesh_heap_elements_offset); heap != nullptr) {
+        elements = heap;
+    }
+
+    return *reinterpret_cast<const void* const*>(elements + mesh_element_hair_data_offset);
+}
+
+// A dynamic mesh batch carries its primitive's index within ITS OWN view's dynamic primitives; the draw adds
+// the offset of the view being rendered. Stock stereo gathers the same primitives for both eyes, so sharing
+// view 0's batches works. Our eyes are culled separately: as soon as one sees a dynamic primitive the other
+// does not, the indices shift and the other eye's hair is drawn with another primitive's transform (the hair
+// of a head in plain view vanishes, frame by frame). Give every eye its own batches; hair it does not see
+// gets none, which the engine supports (hair that is only visible to shadows).
+void bind_own_meshes(uint8_t* view, const MeshElementArray& elements) {
+    auto& macro_groups = *reinterpret_cast<MacroGroupArray*>(view + view_macro_groups_offset);
+
+    for (int32_t i = 0; i < macro_groups.num; ++i) {
+        auto& group = macro_groups.data[i];
+
+        for (int32_t j = 0; j < group.num_primitives; ++j) {
+            auto& primitive = group.primitives[j];
+
+            if (primitive.primitive_scene_proxy == nullptr) {
+                continue;
+            }
+
+            const auto* const end = elements.data + elements.num;
+            const auto* const own = std::find_if(static_cast<const MeshBatchAndRelevance*>(elements.data), end, [&](const auto& e) {
+                return e.primitive_scene_proxy == primitive.primitive_scene_proxy && e.mesh != nullptr &&
+                    hair_data_of(e.mesh) == primitive.hair_data;
+            });
+
+            primitive.mesh = own != end ? own->mesh : nullptr;
+        }
+    }
+}
+
+// Called once per view, right after its macro groups are complete (view 1: right after they were copied
+// from view 0) and before anything is drawn with their meshes.
+void render_hair_deep_shadows(void* graph_builder, void* scene, uint8_t* view, void* instance_culling_manager) {
+    for (size_t eye = 0; eye < 2; ++eye) {
+        if (view != nullptr && g_eye_elements.view[eye] == view) {
+            bind_own_meshes(view, g_eye_elements.elements[eye]);
+            if (eye == 1) {
+                SPDLOG_INFO_ONCE("[Stalker2][NativeStereo][Hair] Each eye draws hair with its own mesh batches");
+            }
+        }
+    }
+
+    g_deep_shadows_hook.call<void>(graph_builder, scene, view, instance_culling_manager);
+}
+
+bool is_native_stereo_pair(uint8_t* left, uint8_t* right) {
+    return *stereo_pass(left) == (int32_t)EStereoscopicPass::eSSP_PRIMARY &&
+        *stereo_pass(right) == (int32_t)EStereoscopicPass::eSSP_PRIMARY;
+}
+
+// Decides which hair is simulated/deformed this frame (and marks it visible in the primary view).
+void create_bookmark_parameters(uint8_t* scene, uint8_t* view, void* out, bool compute_visible_instances) {
+    uint8_t* right = nullptr;
+
+    if (compute_visible_instances && view != nullptr && is_active()) {
+        // FSceneRenderer points its family's Views at its own FViewInfo array: require exactly the two eyes.
+        auto* const family = *reinterpret_cast<sdk::FSceneViewFamily**>(view + view_family_offset);
+        const auto* const views = family != nullptr ? family->get_views() : nullptr;
+
+        if (views != nullptr && views->data != nullptr && views->count == 2 &&
+            reinterpret_cast<uint8_t*>(views->data[0]) == view &&
+            reinterpret_cast<uint8_t*>(views->data[1]) == view + view_info_size &&
+            is_native_stereo_pair(view, view + view_info_size))
+        {
+            right = view + view_info_size;
+        }
+
+        if (right == nullptr) {
+            SPDLOG_INFO_ONCE("[Stalker2][NativeStereo][Hair] A frame without two native stereo eyes keeps the engine's hair list");
+        }
+    }
+
+    if (right == nullptr) {
+        g_visible_hook.call<void>(scene, view, out, compute_visible_instances);
+        return;
+    }
+
+    const ScopedBothEyesElements strands{view, right, view_hair_strands_elements_offset};
+    const ScopedBothEyesElements cards{view, right, view_hair_cards_elements_offset};
+
+    if (strands.added() != 0 || cards.added() != 0) {
+        SPDLOG_INFO_ONCE("[Stalker2][NativeStereo][Hair] Added hair only the right eye sees (strands {}, cards {})", strands.added(), cards.added());
+    }
+
+    g_visible_hook.call<void>(scene, view, out, compute_visible_instances);
+}
+
 void render_hair_prepass(void* graph_builder, void* scene, ViewInfoArray* views, void* instance_culling_manager,
     void* instances_visibility_type)
 {
     int32_t* right_eye_pass = nullptr;
+    std::optional<ScopedBothEyesElements> both_eyes_strands{};
 
     if (views != nullptr && views->data != nullptr && views->num == 2 && is_active()) {
         auto* const left = views->data;
         auto* const right = views->data + view_info_size;
 
-        if (*stereo_pass(left) == (int32_t)EStereoscopicPass::eSSP_PRIMARY &&
-            *stereo_pass(right) == (int32_t)EStereoscopicPass::eSSP_PRIMARY)
-        {
+        if (is_native_stereo_pair(left, right)) {
+            // Before the left list is merged.
+            g_eye_elements.view[0] = left;
+            g_eye_elements.view[1] = right;
+            g_eye_elements.elements[0] = *reinterpret_cast<const MeshElementArray*>(left + view_hair_strands_elements_offset);
+            g_eye_elements.elements[1] = *reinterpret_cast<const MeshElementArray*>(right + view_hair_strands_elements_offset);
+
+            // Only together with create_bookmark_parameters: hair it did not see has not been deformed.
+            if (g_visible_hook) {
+                both_eyes_strands.emplace(left, right, view_hair_strands_elements_offset);
+            }
+
             right_eye_pass = stereo_pass(right);
             *right_eye_pass = (int32_t)EStereoscopicPass::eSSP_SECONDARY;
             g_shared_right_view.store(reinterpret_cast<uintptr_t>(right), std::memory_order_release);
@@ -6064,15 +6311,17 @@ void render_hair_prepass(void* graph_builder, void* scene, ViewInfoArray* views,
     }
 
     g_prepass_hook.call<void>(graph_builder, scene, views, instance_culling_manager, instances_visibility_type);
+    g_eye_elements = {};
 
     if (right_eye_pass != nullptr) {
         *right_eye_pass = (int32_t)EStereoscopicPass::eSSP_PRIMARY;
     }
 }
 
-// Runs during RDG setup AND inside pass lambdas (light function scissor), possibly on worker threads, so
-// it must not touch the shared view: for the right eye whose hair data is the left eye's copy it computes
-// the engine's SECONDARY result itself (union of the macro group screen rects + ViewRect.Min).
+// Sizes the hair sample buffers and the light function scissor. Runs during RDG setup AND inside pass
+// lambdas, possibly on worker threads, so it must not touch the shared view. The right eye's macro groups are
+// the left eye's copy and their screen rects are clamped to the LEFT view: too small, or empty, for hair at
+// the edge of it. Use the right eye's whole view instead.
 IntRect* compute_visible_macro_groups_rect(IntRect* out, uint8_t* view, const IntRect* view_rect,
     const ViewInfoArray* macro_group_datas)
 {
@@ -6084,36 +6333,7 @@ IntRect* compute_visible_macro_groups_rect(IntRect* out, uint8_t* view, const In
         return g_rect_hook.call<IntRect*>(out, view, view_rect, macro_group_datas);
     }
 
-    if (*g_rect_optim_enable <= 0 || macro_group_datas == nullptr || macro_group_datas->num <= 0 ||
-        macro_group_datas->data == nullptr)
-    {
-        *out = *view_rect;
-        return out;
-    }
-
-    IntRect total{INT_MAX, INT_MAX, -INT_MAX, -INT_MAX};
-
-    for (int32_t i = 0; i < macro_group_datas->num; ++i) {
-        const auto& screen_rect = *reinterpret_cast<const IntRect*>(
-            macro_group_datas->data + i * macro_group_data_size + macro_group_screen_rect_offset);
-        total.min_x = std::min(total.min_x, screen_rect.min_x);
-        total.min_y = std::min(total.min_y, screen_rect.min_y);
-        total.max_x = std::max(total.max_x, screen_rect.max_x);
-        total.max_y = std::max(total.max_y, screen_rect.max_y);
-    }
-
-    if (total.min_x >= total.max_x || total.min_y >= total.max_y) {
-        *out = *view_rect;
-        return out;
-    }
-
-    const auto& view_rect_min = *reinterpret_cast<const IntRect*>(view + view_rect_min_offset);
-    total.min_x += view_rect_min.min_x;
-    total.min_y += view_rect_min.min_y;
-    total.max_x += view_rect_min.min_x;
-    total.max_y += view_rect_min.min_y;
-
-    *out = total;
+    *out = *view_rect;
     return out;
 }
 
@@ -6165,31 +6385,45 @@ void install() {
         prepass_valid = check.has_value();
     }
 
-    // ComputeVisibleHairStrandsMacroGroupsRect: unique head -> unwind start -> SECONDARY check and
-    // ViewRect.Min read at their exact offsets; GHairVisibilityRectOptimEnable from the head's RIP operand.
-    const auto rect = scan_unique(module_base, module_size, rect_signature);
-    const auto rect_start = rect ? utility::find_function_start_unwind(*rect) : std::nullopt;
-    bool rect_valid = rect.has_value() && rect_start == rect && is_executable_process_range(*rect, rect_code_extent) &&
-        matches_at(*rect + rect_secondary_check_offset, rect_secondary_check) &&
-        matches_at(*rect + rect_view_rect_min_offset, rect_view_rect_min_read);
+    // RenderHairStrandsDeepShadows: both of its calls in RenderHairPrePass must agree on the target.
+    std::optional<uintptr_t> deep_shadows{};
+    if (prepass_valid && matches_at(*copy_site + prepass_deep_shadows_args_offset, prepass_deep_shadows_call)) {
+        const auto call_target = [](uintptr_t call) { return call + 5 + *reinterpret_cast<const int32_t*>(call + 1); };
+        const auto target = call_target(*copy_site + prepass_deep_shadows_call_offset);
 
-    if (rect_valid) {
-        const auto disp = *reinterpret_cast<const int32_t*>(*rect + rect_optim_cmp_offset + 2);
-        const auto optim_address = *rect + rect_optim_cmp_offset + 7 + disp;
-        rect_valid = optim_address >= module_base && optim_address + sizeof(int32_t) <= module_base + module_size;
-        if (rect_valid) {
-            g_rect_optim_enable = reinterpret_cast<const int32_t*>(optim_address);
+        // VoxelizeHairStrands is called with the same registers just before: look at every match.
+        for (auto at = *prepass; at < *copy_site && !deep_shadows;) {
+            const auto call = utility::scan(at, *copy_site - at, std::string{prepass_deep_shadows_first_call});
+            if (!call) {
+                break;
+            }
+
+            if (call_target(*call + 12) == target && utility::find_function_start_unwind(target) == target) {
+                deep_shadows = target;
+            }
+
+            at = *call + 1;
         }
     }
+    prepass_valid = prepass_valid && deep_shadows.has_value();
+
+    // ComputeVisibleHairStrandsMacroGroupsRect: unique head -> unwind start -> SECONDARY check and
+    // ViewRect.Min read at their exact offsets.
+    const auto rect = scan_unique(module_base, module_size, rect_signature);
+    const auto rect_start = rect ? utility::find_function_start_unwind(*rect) : std::nullopt;
+    const bool rect_valid = rect.has_value() && rect_start == rect && is_executable_process_range(*rect, rect_code_extent) &&
+        matches_at(*rect + rect_secondary_check_offset, rect_secondary_check) &&
+        matches_at(*rect + rect_view_rect_min_offset, rect_view_rect_min_read);
 
     // Both or neither: sharing view 0's macro groups without the rect offset would put the right eye's
     // hair visibility in the left eye's rect.
     if (!prepass_valid || !rect_valid) {
         SPDLOG_WARN(
-            "[Stalker2][NativeStereo][Hair] Exact signatures not found (RenderHairPrePass {} copy={:x} start={:x}, MacroGroupsRect {} match={:x} start={:x}); hair stays per eye",
+            "[Stalker2][NativeStereo][Hair] Exact signatures not found (RenderHairPrePass {} copy={:x} start={:x} deep_shadows={:x}, MacroGroupsRect {} match={:x} start={:x}); hair stays per eye",
             prepass_valid,
             copy_site.value_or(0),
             prepass.value_or(0),
+            deep_shadows.value_or(0),
             rect_valid,
             rect.value_or(0),
             rect_start.value_or(0));
@@ -6203,13 +6437,41 @@ void install() {
     }
     g_rect_hook = std::move(rect_hook);
 
+    auto deep_shadows_hook = safetyhook::create_inline(reinterpret_cast<void*>(*deep_shadows), &render_hair_deep_shadows);
+    if (!deep_shadows_hook) {
+        SPDLOG_ERROR("[Stalker2][NativeStereo][Hair] Failed to hook RenderHairStrandsDeepShadows at {:x}", *deep_shadows);
+        g_rect_hook = {};
+        return;
+    }
+    g_deep_shadows_hook = std::move(deep_shadows_hook);
+
     auto prepass_hook = safetyhook::create_inline(reinterpret_cast<void*>(*prepass), &render_hair_prepass);
     if (!prepass_hook) {
         SPDLOG_ERROR("[Stalker2][NativeStereo][Hair] Failed to hook RenderHairPrePass at {:x}", *prepass);
         g_rect_hook = {};
+        g_deep_shadows_hook = {};
         return;
     }
     g_prepass_hook = std::move(prepass_hook);
+
+    const auto visible = scan_unique(module_base, module_size, visible_signature);
+    const bool visible_valid = visible.has_value() && utility::find_function_start_unwind(*visible) == visible &&
+        is_executable_process_range(*visible, visible_code_extent) &&
+        std::all_of(visible_checks.begin(), visible_checks.end(), [&](const auto& check) {
+            return matches_at(*visible + check.offset, check.bytes);
+        });
+
+    if (visible_valid) {
+        if (auto visible_hook = safetyhook::create_inline(reinterpret_cast<void*>(*visible), &create_bookmark_parameters)) {
+            g_visible_hook = std::move(visible_hook);
+            SPDLOG_INFO("[Stalker2][NativeStereo][Hair] Hooked CreateHairStrandsBookmarkParameters at {:x}", *visible);
+        } else {
+            SPDLOG_ERROR("[Stalker2][NativeStereo][Hair] Failed to hook CreateHairStrandsBookmarkParameters at {:x}", *visible);
+        }
+    } else {
+        SPDLOG_WARN("[Stalker2][NativeStereo][Hair] CreateHairStrandsBookmarkParameters not found (match={:x}); hair outside the left eye's view is missing in the right eye",
+            visible.value_or(0));
+    }
 
     SPDLOG_INFO(
         "[Stalker2][NativeStereo][Hair] Hooked RenderHairPrePass at {:x} and ComputeVisibleHairStrandsMacroGroupsRect at {:x}",
@@ -6217,6 +6479,274 @@ void install() {
         *rect);
 }
 } // namespace stalker2_hair_stereo
+
+// Stalker 2 plain Native Stereo: only the left eye got wet in the rain (ground, puddles and walls; the
+// right eye stayed dry and brighter). GSC's rain wetness pass (RainWetness.usf, FRainWetnessCS, called
+// from the base pass code) runs once, for Views[0], and its shader addresses the GBuffer with the raw
+// dispatch id up to the view SIZE, so it cannot reach a view whose ViewRect.Min.x is not 0. Native Fix
+// renders the right eye at x = 0 in its own target and is unaffected.
+// Run the pass a second time for Views[1] with a right-eye version of the shader: the same bytecode with
+// its viewport width compares inverted (see Stalker2RainWetnessShader.hpp), dispatched over the full
+// double-wide width with ViewportSize.x = right ViewRect.Min.x. That version writes x >= Min.x only and
+// everything per view (matrices, rain shadow map, settings) comes from the right view itself.
+namespace stalker2_rain_wetness {
+constexpr size_t view_rect_offset = 0x2A50;
+constexpr size_t renderer_views_offset = 0x3C0;
+
+// FRDGPass of the wetness dispatch: lambda captures.
+constexpr size_t pass_parameters_offset = 0x1C8;
+constexpr size_t pass_group_count_offset = 0x1E0;
+constexpr size_t parameters_viewport_size_offset = 0x58;
+constexpr int32_t thread_group_size = 16;
+
+// FD3D12ComputeShader (created with this allocation size).
+constexpr size_t shader_object_size = 0xE8;
+constexpr size_t shader_ref_count_offset = 0x8;
+constexpr size_t shader_code_offset = 0xA8; // TArray<uint8>
+
+// if (Views.Num() != 0) AddRainWetnessPass(GraphBuilder, SceneTextures, Views[0]);
+constexpr std::string_view call_site_signature{
+    "41 83 BC 24 C8 03 00 00 00 74 13 4D 8B 84 24 C0 03 00 00 48 89 F9 4C 89 EA E8 ? ? ? ? 48 8B 84 24 00 01 00 00"};
+constexpr size_t call_site_call_offset = 25;
+constexpr size_t call_site_return_offset = 30;
+
+constexpr size_t pass_function_max_extent = 0x1800;
+// Parameters->ViewportSize = View.ViewRect.Size()
+constexpr std::string_view viewport_size_signature{
+    "8B 87 58 2A 00 00 8B 8F 5C 2A 00 00 2B 87 50 2A 00 00 2B 8F 54 2A 00 00 48 C1 E1 20 48 09 C8 49 89 45 68"};
+constexpr std::string_view parameters_base_signature{"4D 8D 7D 10"}; // the parameter struct starts at +0x10 (ViewportSize +0x58)
+// new (pass) TRDGLambdaPass: vtable, metadata, parameters, shader reference, group count
+constexpr std::string_view pass_init_signature{
+    "48 8D 05 ? ? ? ? 49 89 04 24 4D 89 94 24 C0 01 00 00 4D 89 BC 24 C8 01 00 00 4D 89 B4 24 D0 01 00 00 "
+    "48 8B 44 24 30 49 89 84 24 D8 01 00 00 41 89 AC 24 E0 01 00 00 45 89 AC 24 E4 01 00 00"};
+// pass->Handle = ...; SetupParameterPass(pass)
+constexpr std::string_view pass_setup_signature{"41 89 44 24 2C 48 89 F1 4C 89 E2 E8"};
+constexpr size_t pass_setup_hook_offset = 5;
+
+// TRDGLambdaPass::Execute: r14 = FRHIComputeShader*, rdi = pass
+constexpr size_t execute_max_extent = 0x640;
+constexpr std::string_view execute_shader_signature{
+    "4C 8B 34 D0 4D 85 F6 0F 84 ? ? ? ? 4D 85 F6 0F 84 ? ? ? ? 0F 57 C0 4C 8D 7C 24 30"};
+constexpr size_t execute_hook_offset = 22;
+
+// D3D12 compute PSO description from FD3D12ComputeShader::Code; the PSO key is the container digest
+// (Code + 4), so the right-eye shader gets its own PSO.
+constexpr std::string_view shader_code_signature{
+    "4D 63 86 B0 00 00 00 4D 8B 9E A8 00 00 00 4D 85 C0 0F 84 ? ? ? ? 49 8B 53 04 49 8B 43 0C"};
+
+struct ByteArray {
+    uint8_t* data;
+    int32_t num;
+    int32_t max;
+};
+
+using AddPassFn = void (*)(void* graph_builder, void* scene_textures, uint8_t* view);
+
+safetyhook::MidHook g_call_site_hook{};
+safetyhook::MidHook g_pass_setup_hook{};
+safetyhook::MidHook g_execute_hook{};
+std::atomic_bool g_install_attempted{false};
+AddPassFn g_add_pass{nullptr};
+thread_local const uint8_t* g_right_view{nullptr}; // set only while the right eye's pass is being added
+
+std::mutex g_shaders_mutex{};
+std::unordered_map<uint8_t*, uint8_t*> g_right_eye_shaders{}; // game shader -> right-eye shader (null: failed)
+
+const stalker2_hair_stereo::IntRect& view_rect(const uint8_t* view) {
+    return *reinterpret_cast<const stalker2_hair_stereo::IntRect*>(view + view_rect_offset);
+}
+
+int32_t group_count(int32_t pixels) {
+    return (pixels + thread_group_size - 1) / thread_group_size;
+}
+
+bool is_active() {
+    const auto vr = VR::get();
+    return vr != nullptr && !vr->is_native_stereo_fix_enabled() && vr->is_hmd_active() &&
+        stalker2_native_stereo_needs_early_localplayer_bootstrap();
+}
+
+// Clones the RHI shader object with patched code. Everything else (root signature, resource tables,
+// binding counts) is identical and stays shared, so the original is kept alive with an extra reference.
+// There are a few permutations; the clones live as long as the game.
+uint8_t* create_right_eye_shader(uint8_t* shader) {
+    const auto& code = *reinterpret_cast<const ByteArray*>(shader + shader_code_offset);
+    std::string error{"no shader code"};
+    std::optional<std::vector<uint8_t>> patched{};
+
+    if (code.data != nullptr && code.num > 0) {
+        patched = stalker2_rain_wetness_shader::build_right_eye_shader(code.data, static_cast<size_t>(code.num), error);
+    }
+
+    if (!patched) {
+        SPDLOG_ERROR("[Stalker2][NativeStereo][Rain] Cannot build the right-eye wetness shader ({} bytes): {}; the right eye stays dry", code.num, error);
+        return nullptr;
+    }
+
+    _InterlockedIncrement(reinterpret_cast<volatile long*>(shader + shader_ref_count_offset));
+
+    auto* const right_code = new uint8_t[patched->size()];
+    std::memcpy(right_code, patched->data(), patched->size());
+
+    auto* const clone = static_cast<uint8_t*>(::operator new(shader_object_size, std::align_val_t{16}));
+    std::memcpy(clone, shader, shader_object_size);
+    auto& clone_code = *reinterpret_cast<ByteArray*>(clone + shader_code_offset);
+    clone_code.data = right_code;
+    clone_code.num = static_cast<int32_t>(patched->size());
+    clone_code.max = clone_code.num;
+
+    SPDLOG_INFO("[Stalker2][NativeStereo][Rain] Built a right-eye wetness shader ({} bytes)", clone_code.num);
+    return clone;
+}
+
+uint8_t* get_right_eye_shader(uint8_t* shader) {
+    std::scoped_lock lock{g_shaders_mutex};
+    if (const auto it = g_right_eye_shaders.find(shader); it != g_right_eye_shaders.end()) {
+        return it->second;
+    }
+    auto* const right_eye_shader = create_right_eye_shader(shader);
+    g_right_eye_shaders.emplace(shader, right_eye_shader);
+    return right_eye_shader;
+}
+
+// Render thread, right after the pass was added for Views[0]: rdi = graph builder, r12 = scene renderer,
+// r13 = scene textures.
+void on_left_pass_added(safetyhook::Context& context) {
+    const auto& views = *reinterpret_cast<const stalker2_hair_stereo::ViewInfoArray*>(context.r12 + renderer_views_offset);
+    if (views.data == nullptr || views.num != 2 || !is_active()) {
+        return;
+    }
+
+    auto* const right_view = views.data + stalker2_hair_stereo::view_info_size;
+    const auto& left = view_rect(views.data);
+    const auto& right = view_rect(right_view);
+
+    // Side by side in one target, both from the top.
+    if (left.min_x != 0 || left.min_y != 0 || right.min_y != 0 || right.min_x < left.max_x || right.max_x <= right.min_x ||
+        right.max_y != left.max_y)
+    {
+        return;
+    }
+
+    g_right_view = right_view;
+    g_add_pass(reinterpret_cast<void*>(context.rdi), reinterpret_cast<void*>(context.r13), right_view);
+    g_right_view = nullptr;
+    SPDLOG_INFO_ONCE("[Stalker2][NativeStereo][Rain] Adding the rain wetness pass for the right eye (x {}..{}, height {})",
+        right.min_x, right.max_x, right.max_y);
+}
+
+// The new pass (r12) is complete but not yet set up.
+void on_pass_setup(safetyhook::Context& context) {
+    if (g_right_view == nullptr) {
+        return;
+    }
+
+    auto* const pass = reinterpret_cast<uint8_t*>(context.r12);
+    auto* const parameters = *reinterpret_cast<uint8_t**>(pass + pass_parameters_offset);
+    const auto& rect = view_rect(g_right_view);
+    auto* const viewport_size = reinterpret_cast<int32_t*>(parameters + parameters_viewport_size_offset);
+
+    viewport_size[0] = rect.min_x;
+    viewport_size[1] = rect.max_y;
+    *reinterpret_cast<int32_t*>(pass + pass_group_count_offset) = group_count(rect.max_x);
+}
+
+// Any render / RHI worker thread. The right eye's pass is the one dispatched past its own ViewportSize.
+void on_execute(safetyhook::Context& context) {
+    const auto* const pass = reinterpret_cast<const uint8_t*>(context.rdi);
+    auto* const parameters = *reinterpret_cast<uint8_t* const*>(pass + pass_parameters_offset);
+    auto* const viewport_size = reinterpret_cast<int32_t*>(parameters + parameters_viewport_size_offset);
+
+    if (*reinterpret_cast<const int32_t*>(pass + pass_group_count_offset) <= group_count(viewport_size[0])) {
+        return;
+    }
+
+    if (auto* const right_eye_shader = get_right_eye_shader(reinterpret_cast<uint8_t*>(context.r14)); right_eye_shader != nullptr) {
+        context.r14 = reinterpret_cast<uintptr_t>(right_eye_shader);
+    } else {
+        // The game's own shader would treat the left eye again: with an empty viewport it writes nothing.
+        viewport_size[0] = 0;
+        viewport_size[1] = 0;
+    }
+}
+
+void install() {
+    if (g_install_attempted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const auto executable = utility::get_executable();
+    const auto module_size = utility::get_module_size(executable).value_or(0);
+    if (executable == nullptr || module_size == 0) {
+        SPDLOG_ERROR("[Stalker2][NativeStereo][Rain] Executable range is unavailable");
+        return;
+    }
+
+    const auto module_base = reinterpret_cast<uintptr_t>(executable);
+    const auto module_end = module_base + module_size;
+    const auto fail = [](std::string_view what) {
+        SPDLOG_WARN("[Stalker2][NativeStereo][Rain] {} not found; the right eye gets no rain wetness without Native Fix", what);
+    };
+    const auto find_in = [&](uintptr_t start, size_t extent, std::string_view signature) -> std::optional<uintptr_t> {
+        if (start < module_base || start + extent > module_end) {
+            return std::nullopt;
+        }
+        return stalker2_hair_stereo::scan_unique(start, extent, signature);
+    };
+
+    if (!stalker2_hair_stereo::scan_unique(module_base, module_size, shader_code_signature)) {
+        return fail("D3D12 compute shader layout");
+    }
+
+    const auto call_site = stalker2_hair_stereo::scan_unique(module_base, module_size, call_site_signature);
+    if (!call_site) {
+        return fail("Rain wetness call site");
+    }
+
+    const auto call = *call_site + call_site_call_offset;
+    const auto add_pass = call + 5 + *reinterpret_cast<const int32_t*>(call + 1);
+    const auto add_pass_entry = utility::find_function_start_unwind(add_pass);
+    if (!add_pass_entry || *add_pass_entry != add_pass || !find_in(add_pass, pass_function_max_extent, viewport_size_signature)) {
+        return fail("Rain wetness pass");
+    }
+
+    const auto pass_init = find_in(add_pass, pass_function_max_extent, pass_init_signature);
+    const auto pass_setup = find_in(add_pass, pass_function_max_extent, pass_setup_signature);
+    if (!pass_init || !pass_setup || *pass_setup < *pass_init || !find_in(add_pass, *pass_init - add_pass, parameters_base_signature)) {
+        return fail("Rain wetness pass layout");
+    }
+
+    const auto pass_vtable = *pass_init + 7 + *reinterpret_cast<const int32_t*>(*pass_init + 3);
+    if (pass_vtable < module_base || pass_vtable + 2 * sizeof(uintptr_t) > module_end) {
+        return fail("Rain wetness pass vtable");
+    }
+    const auto execute = reinterpret_cast<const uintptr_t*>(pass_vtable)[1];
+    const auto execute_shader = find_in(execute, execute_max_extent, execute_shader_signature);
+    if (!execute_shader) {
+        return fail("Rain wetness pass execution");
+    }
+
+    g_add_pass = reinterpret_cast<AddPassFn>(add_pass);
+
+    // The call site goes last: without it the other two never see a right-eye pass.
+    g_execute_hook = safetyhook::create_mid(reinterpret_cast<void*>(*execute_shader + execute_hook_offset), &on_execute);
+    if (g_execute_hook) {
+        g_pass_setup_hook = safetyhook::create_mid(reinterpret_cast<void*>(*pass_setup + pass_setup_hook_offset), &on_pass_setup);
+    }
+    if (g_pass_setup_hook) {
+        g_call_site_hook = safetyhook::create_mid(reinterpret_cast<void*>(*call_site + call_site_return_offset), &on_left_pass_added);
+    }
+    if (!g_call_site_hook) {
+        SPDLOG_ERROR("[Stalker2][NativeStereo][Rain] Failed to hook the rain wetness pass");
+        g_pass_setup_hook = {};
+        g_execute_hook = {};
+        return;
+    }
+
+    SPDLOG_INFO("[Stalker2][NativeStereo][Rain] Hooked the rain wetness pass at {:x} (called from {:x}, executed by {:x})",
+        add_pass, *call_site, execute);
+}
+} // namespace stalker2_rain_wetness
 
 // Avowed plain Native Stereo (Native Fix off): the right eye was black (or stale tiles with
 // r.PostProcessing.PropagateAlpha 0). Obsidian's item outline pass (PostProcessItemOutline.usf) copies
@@ -25052,6 +25582,10 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor_impl(sdk::FScen
         restore_init_options_after_constructor = true;
         SPDLOG_INFO_ONCE("[Stalker2][NativeStereo] Constructing the right eye as PRIMARY (Native Fix off)");
         stalker2_hair_stereo::install();
+    }
+
+    if (!vr->is_native_stereo_fix_enabled() && stalker2_native_stereo_needs_early_localplayer_bootstrap()) {
+        stalker2_rain_wetness::install();
     }
 
     if (avowed_is_current_game() && avowed_item_outline::is_plain_native_stereo()) {
