@@ -6809,12 +6809,16 @@ bool stalker2_uses_lazy_synced_viewstates() {
     }
 
     const auto vr = VR::get();
-    // AFW is AFR-like but not "strict synchronized"; on this Stalker 2 build it must
-    // still take the lazy view-state allocator path, since the generic LocalPlayer
-    // view-count fix re-runs GSCLocalPlayer::PostInitProperties (delegates/flags).
+    // AFW and plain Alternating are AFR-like but not "strict synchronized"; on this Stalker 2
+    // build they must still take the lazy view-state allocator path, since the generic LocalPlayer
+    // view-count fix re-runs GSCLocalPlayer::PostInitProperties (delegates/flags). Replayed from the
+    // GetViewPoint hook it stops world rendering: the render frame count freezes, so AFR's frame
+    // parity feeds one eye forever (right eye black, 2026-12-24). Extreme Compatibility also reports
+    // AFR under Native Stereo, which keeps the existing bootstrap.
+    const bool plain_afr = vr != nullptr && vr->is_using_afr() && !vr->is_extreme_compatibility_mode_enabled();
     return vr != nullptr && uevr::vr_compatibility::should_avoid_stalker2_synced_post_init(
         true,
-        vr->is_using_strict_synchronized_afr() || vr->is_afw_rendering_method_selected(),
+        vr->is_using_strict_synchronized_afr() || vr->is_afw_rendering_method_selected() || plain_afr,
         vr->is_native_stereo_fix_enabled(),
         vr->is_splitscreen_compatibility_enabled(),
         vr->is_sceneview_compatibility_enabled());

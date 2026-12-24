@@ -893,9 +893,11 @@ void test_stalker2_lazy_ghost_bootstrap() {
     for (const auto method : {RenderingMethod::NativeStereo, RenderingMethod::Synchronized,
                              RenderingMethod::Alternating, RenderingMethod::SyntheticDibr,
                              RenderingMethod::SyntheticDibrSingleView}) {
-        expect(should_avoid_stalker2_synced_post_init(true, method == RenderingMethod::Synchronized, false, false, false) ==
-               (method == RenderingMethod::Synchronized),
-            "only explicit Synced may select lazy bootstrap, never Native under Extreme Compatibility");
+        // Same mode test as the caller: every AFR mode, but not Native under Extreme Compatibility.
+        const bool afr = is_using_afr(method, false);
+        expect(should_avoid_stalker2_synced_post_init(true, afr, false, false, false) ==
+               (method == RenderingMethod::Synchronized || method == RenderingMethod::Alternating),
+            "Synced and plain Alternating must select lazy bootstrap, Native must not");
     }
 
     for (unsigned mask = 0; mask < 16; ++mask) {
