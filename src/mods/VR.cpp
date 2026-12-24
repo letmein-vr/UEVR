@@ -159,6 +159,11 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
             src.pTexture = depth;
             src.initialState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             vr->d3d12Renderer->Copy(InCmdList, vr->depthDesc[nEye], src);
+            unsigned int render_width = 0;
+            unsigned int render_height = 0;
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &render_width);
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &render_height);
+            vr->afw_rendered_depth[nEye] = {render_width, render_height, {vr->jitterOffset[0], vr->jitterOffset[1]}};
             if (motionVectors && vr->rawMVDesc[nEye].pTexture != motionVectors) {
                 vr->rawMVDesc[nEye].pTexture = motionVectors;
                 vr->rawMVDesc[nEye].initialState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -182,7 +187,35 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                     mvParams.IgnoreMotionThreshold = vr->get_ignore_motion_threshold();
                     mvParams.InUEVelocityPrev = &vr->rawVelocityDesc[nEyeOther];
                     mvParams.InDepthPrev = &vr->depthDesc[nEyeOther];
+
+                    // The correction needs the other eye to have seen the surface, and changes the velocity texture.
+                    auto& object_motion = vr->get_afw_object_motion();
+                    const auto edge_depth = vr->get_afw_edge_depth();
+                    const auto velocity = object_motion.keep_velocity(vr->d3d12Renderer, InCmdList, nEye, vr->rawVelocityDesc[nEye]);
                     vr->d3d12Renderer->CorrectMotionVectors(InCmdList, vr->rawMVDesc[nEye], mvParams);
+                    if (velocity != nullptr && edge_depth != VR::AFW_EDGE_DEPTH_OFF) {
+                        const auto jitter_sign = edge_depth == VR::AFW_EDGE_DEPTH_REVERSED ? -1.0f : 1.0f;
+                        const auto& other = vr->afw_rendered_depth[nEyeOther];
+                        vrmod::AFWObjectMotion::Input input{};
+                        input.eye = nEye;
+                        input.depth = &vr->depthDesc[nEye];
+                        input.velocity = velocity;
+                        input.motion_vectors = &vr->rawMVDesc[nEye];
+                        input.render_width = render_width;
+                        input.render_height = render_height;
+                        input.jitter[0] = vr->jitterOffset[0] * jitter_sign;
+                        input.jitter[1] = vr->jitterOffset[1] * jitter_sign;
+                        input.other_depth = &vr->depthDesc[nEyeOther];
+                        input.other_velocity = &object_motion.velocity(nEyeOther);
+                        input.other_render_width = other.width;
+                        input.other_render_height = other.height;
+                        input.other_jitter[0] = other.jitter[0] * jitter_sign;
+                        input.other_jitter[1] = other.jitter[1] * jitter_sign;
+                        input.motion_scale[0] = mvScale[0];
+                        input.motion_scale[1] = mvScale[1];
+                        input.camera = vr->cameraDataForMV[nEye];
+                        object_motion.evaluate(vr->d3d12Renderer, InCmdList, input);
+                    }
                     vr->d3d12Renderer->Copy(InCmdList, vr->motionVectorsDesc[nEye], vr->rawMVDesc[nEye]);
                 }
             } else {
@@ -413,6 +446,7 @@ void WINAPI hk_ID3D12GraphicsCommandList_ClearDepthStencilView(ID3D12GraphicsCom
                 src.pTexture = depth;
                 src.initialState = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
                 vr->d3d12Renderer->Copy(This, vr->depthDesc[nEye], src);
+                vr->afw_rendered_depth[nEye] = {}; // whole texture, jitter unknown
             }
         }
     }
@@ -9578,6 +9612,15 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     //m_use_uint64->draw("Use UINT64");
                     m_clear_before_framewarp->draw("Clear Before Framewarp");
                     m_framewarp_debug->draw("Debug Framewarp");
+                    ImGui::Spacing();
+                    m_afw_edge_depth->draw("Edge Depth");
+                    ImGui::TextWrapped("Gives AFW depth at full image resolution. Meant to reduce broken lines beside hands and weapons.");
+                    if (ImGui::Button("Record Frames")) {
+                        m_d3d12.m_afw_recorder.request();
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(m_d3d12.m_afw_recorder.status());
+                    ImGui::TextWrapped("Saves 24 frames (about 4 GB) to the game's UEVR folder, for finding AFW image errors.");
                     ImGui::Spacing();
                     m_enable_sharpening->draw("Enable Sharpening");
                     m_sharpness->draw("Sharpness");

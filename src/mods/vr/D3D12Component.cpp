@@ -1,4 +1,5 @@
 #include <d3dcompiler.h>
+#include <glm/gtc/type_ptr.hpp>
 
 #include <openvr.h>
 #include <utility/Module.hpp>
@@ -35,10 +36,19 @@
 #include "shaders/Compiled/bl4_reticle_key_SpritePixelShaderExtract.inc"
 #include "shaders/Compiled/bl4_reticle_key_SpritePixelShaderRemove.inc"
 #include "shaders/Compiled/bl4_reticle_key_SpritePixelShaderHudEdge.inc"
+#include "shaders/Compiled/afw_edge_depth_EdgeDepth.inc"
+#include "shaders/Compiled/afw_fill_gaps_FillGaps.inc"
+#include "shaders/Compiled/afw_fill_gaps_FindArrivals.inc"
+#include "shaders/Compiled/afw_object_motion_MotionTiles.inc"
+#include "shaders/Compiled/afw_object_motion_SpreadTiles.inc"
+#include "shaders/Compiled/afw_object_motion_FixMotion.inc"
+#include "shaders/Compiled/afw_object_motion_HistoryMotion.inc"
+#include "shaders/Compiled/afw_history_tiles_HistoryTiles.inc"
 
 #include "d3d12/DirectXTK.hpp"
 
 #include "D3D12Component.hpp"
+#include "PDAFWWorkingSize.hpp"
 #include "NativeOpenXRArrayD3D12.hpp"
 #include "NativeOpenXRSubmitGuard.hpp"
 #include "GalacticRacerRenderTargets.hpp"
@@ -50,6 +60,188 @@
 #include "DispatchMovieOpenXR.hpp"
 
 //#define AFR_DEPTH_TEMP_DISABLED
+
+bool vrmod::AFWObjectMotion::setup(ID3D12Device* device) {
+    if (device == nullptr) {
+        return false;
+    }
+
+    std::array<D3D12_DESCRIPTOR_RANGE, 3> ranges{};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = NUM_SRVS;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = 1;
+    ranges[1].OffsetInDescriptorsFromTableStart = NUM_SRVS;
+    ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[2].NumDescriptors = 4;
+    ranges[2].RegisterSpace = 1;
+    ranges[2].OffsetInDescriptorsFromTableStart = NUM_SRVS + 1;
+
+    std::array<D3D12_ROOT_PARAMETER, 2> parameters{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[0].DescriptorTable.NumDescriptorRanges = (UINT)ranges.size();
+    parameters[0].DescriptorTable.pDescriptorRanges = ranges.data();
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+
+    D3D12_ROOT_SIGNATURE_DESC root_desc{};
+    root_desc.NumParameters = (UINT)parameters.size();
+    root_desc.pParameters = parameters.data();
+
+    d3d12::ComPtr<ID3DBlob> blob{};
+    d3d12::ComPtr<ID3DBlob> error{};
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = NUM_SLOTS * NUM_DESCRIPTORS;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    D3D12_HEAP_PROPERTIES upload_heap{};
+    upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = (UINT64)NUM_SLOTS * CONSTANTS_SIZE;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_RANGE no_read{};
+
+    const auto pipeline = [&](const void* code, size_t size, d3d12::ComPtr<ID3D12PipelineState>& pso, const wchar_t* name) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = m_root_signature.Get();
+        desc.CS = {code, size};
+        if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)))) {
+            return false;
+        }
+        pso->SetName(name);
+        return true;
+    };
+
+    if (FAILED(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&m_root_signature))) ||
+        FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_heap))) ||
+        FAILED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_constants))) ||
+        FAILED(m_constants->Map(0, &no_read, (void**)&m_constants_data)) ||
+        !pipeline(afw_object_motion_MotionTiles, sizeof(afw_object_motion_MotionTiles), m_tiles_pso, L"AFW Motion Tiles") ||
+        !pipeline(afw_object_motion_SpreadTiles, sizeof(afw_object_motion_SpreadTiles), m_spread_pso, L"AFW Spread Tiles") ||
+        !pipeline(afw_object_motion_FixMotion, sizeof(afw_object_motion_FixMotion), m_fix_pso, L"AFW Fix Motion") ||
+        !pipeline(afw_object_motion_HistoryMotion, sizeof(afw_object_motion_HistoryMotion), m_history_pso, L"AFW History Motion"))
+    {
+        spdlog::error("[AFW] Object motion fix: setup failed");
+        return false;
+    }
+
+    m_descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return true;
+}
+
+bool vrmod::AFWEdgeDepth::setup(ID3D12Device* device) {
+    if (device == nullptr) {
+        return false;
+    }
+
+    std::array<D3D12_DESCRIPTOR_RANGE, 2> ranges{};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = NUM_SRVS;
+    ranges[0].OffsetInDescriptorsFromTableStart = 0;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = 2;
+    ranges[1].OffsetInDescriptorsFromTableStart = NUM_SRVS;
+
+    std::array<D3D12_ROOT_PARAMETER, 2> parameters{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[0].DescriptorTable.NumDescriptorRanges = (UINT)ranges.size();
+    parameters[0].DescriptorTable.pDescriptorRanges = ranges.data();
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+
+    D3D12_ROOT_SIGNATURE_DESC root_desc{};
+    root_desc.NumParameters = (UINT)parameters.size();
+    root_desc.pParameters = parameters.data();
+    root_desc.NumStaticSamplers = 1;
+    root_desc.pStaticSamplers = &sampler;
+
+    d3d12::ComPtr<ID3DBlob> blob{};
+    d3d12::ComPtr<ID3DBlob> error{};
+    if (FAILED(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&m_root_signature))))
+    {
+        spdlog::error("[AFW] Edge depth: failed to create the root signature");
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = NUM_SLOTS * NUM_DESCRIPTORS;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_heap)))) {
+        spdlog::error("[AFW] Edge depth: failed to create the descriptor heap");
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES upload_heap{};
+    upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = (UINT64)NUM_SLOTS * CONSTANTS_SIZE;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_RANGE no_read{};
+    if (FAILED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_constants))) ||
+        FAILED(m_constants->Map(0, &no_read, (void**)&m_constants_data)))
+    {
+        spdlog::error("[AFW] Edge depth: failed to create the constant buffer");
+        return false;
+    }
+
+    m_descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = m_root_signature.Get();
+    pso_desc.CS = {afw_edge_depth_EdgeDepth, sizeof(afw_edge_depth_EdgeDepth)};
+    if (FAILED(device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&m_pso)))) {
+        spdlog::error("[AFW] Edge depth: failed to create the pipeline state");
+        return false;
+    }
+
+    m_pso->SetName(L"AFW Edge Depth");
+
+    pso_desc.CS = {afw_fill_gaps_FillGaps, sizeof(afw_fill_gaps_FillGaps)};
+    if (FAILED(device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&m_fill_pso)))) {
+        spdlog::error("[AFW] Gap fill: failed to create the pipeline state");
+        return false;
+    }
+
+    m_fill_pso->SetName(L"AFW Gap Fill");
+
+    pso_desc.CS = {afw_history_tiles_HistoryTiles, sizeof(afw_history_tiles_HistoryTiles)};
+    if (FAILED(device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&m_tiles_pso)))) {
+        spdlog::error("[AFW] History tiles: failed to create the pipeline state");
+        return false;
+    }
+
+    m_tiles_pso->SetName(L"AFW History Tiles");
+
+    pso_desc.CS = {afw_fill_gaps_FindArrivals, sizeof(afw_fill_gaps_FindArrivals)};
+    if (FAILED(device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&m_arrivals_pso)))) {
+        spdlog::error("[AFW] Arrivals: failed to create the pipeline state");
+        return false;
+    }
+
+    m_arrivals_pso->SetName(L"AFW Arrivals");
+    return true;
+}
 
 constexpr auto ENGINE_SRC_DEPTH = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 constexpr auto ENGINE_SRC_COLOR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -4964,6 +5156,101 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         s_CurrentEyeFrameBuffer.depth = vr->depthDesc[nEye];
         s_CurrentEyeFrameBuffer.motionVectors = vr->motionVectorsDesc[nEye];
 
+        {
+            AFWRecorder::FrameInfo info{};
+            info.eye = nEye;
+            info.frame = vr->get_render_frame_count();
+            info.render_size[0] = vr->afw_rendered_depth[nEye].width;
+            info.render_size[1] = vr->afw_rendered_depth[nEye].height;
+            info.jitter[0] = vr->afw_rendered_depth[nEye].jitter[0];
+            info.jitter[1] = vr->afw_rendered_depth[nEye].jitter[1];
+            info.motion_scale[0] = vr->mvScale[0];
+            info.motion_scale[1] = vr->mvScale[1];
+            info.ignore_motion_threshold = vr->m_ignore_motion_threshold->value();
+            info.same_eye = vr->is_ghosting_fix_enabled() ? 1 : 0;
+            info.mode = (uint32_t)vr->m_framewarp_mode->value();
+            for (int i = 0; i < 2; ++i) {
+                info.camera[i] = vr->cameraData[i];
+                info.camera_mv[i] = vr->cameraDataForMV[i];
+            }
+            m_afw_recorder.begin_frame(info, Framework::get_persistent_dir("afw_recording"));
+        }
+        const auto record = [&](const TextureDesc& texture, AFWRecorder::Image image) {
+            m_afw_recorder.copy(vr->d3d12Renderer->GetDevice(), cmdList, texture, image);
+        };
+        record(s_CurrentEyeFrameBuffer.color, AFWRecorder::COLOR);
+        record(s_CurrentEyeFrameBuffer.depth, AFWRecorder::DEPTH);
+        record(s_CurrentEyeFrameBuffer.motionVectors, AFWRecorder::MOTION);
+        if (vr->is_ghosting_fix_enabled() && vr->is_fix_object_motion_vector()) {
+            record(m_afw_object_motion.velocity(nEye), AFWRecorder::VELOCITY);
+        }
+
+        bool edge_depth_active = false;
+        if (const auto edge_depth = vr->m_afw_edge_depth->value(); edge_depth != VR::AFW_EDGE_DEPTH_OFF) {
+            const auto& projection = vr->cameraData[nEye].srcViewToClipMatrix;
+            const auto jitter_sign = edge_depth == VR::AFW_EDGE_DEPTH_REVERSED ? -1.0f : 1.0f;
+            const auto& rendered = vr->afw_rendered_depth[nEye];
+
+            AFWEdgeDepth::Input input{};
+            input.color = &s_CurrentEyeFrameBuffer.color;
+            input.depth = &vr->depthDesc[nEye];
+            input.motion_vectors = &vr->motionVectorsDesc[nEye];
+            input.render_width = rendered.width;
+            input.render_height = rendered.height;
+            input.jitter[0] = rendered.jitter[0] * jitter_sign;
+            input.jitter[1] = rendered.jitter[1] * jitter_sign;
+            input.near_plane = projection[3][2];
+            input.focal_length = projection[0][0] * 0.5f * (float)eyeFrameBuffer.color.pTexture->GetDesc().Width;
+            input.motion_scale[0] = vr->mvScale[0];
+            input.motion_scale[1] = vr->mvScale[1];
+            input.ignore_motion_threshold = vr->m_ignore_motion_threshold->value();
+
+            // The motion vectors point to this eye's previous frame, or to the other eye's without the ghosting fix.
+            const auto& camera = vr->cameraData[nEye];
+            const auto& camera_history = vr->cameraDataForMV[nEye];
+            const auto& other_eye_camera = vr->cameraData[nEye == EyeLeft ? EyeRight : EyeLeft];
+            const bool same_eye = vr->is_ghosting_fix_enabled();
+            const glm::dmat4 clip_to_world =
+                glm::dmat4{camera.srcViewToWorldMatrix} * glm::inverse(glm::dmat4{camera.srcViewToClipMatrix});
+            const glm::dmat4 world_to_prev_view = glm::inverse(
+                glm::dmat4{same_eye ? camera_history.srcViewToWorldMatrixPrev : other_eye_camera.srcViewToWorldMatrix});
+            const glm::dmat4 prev_view_to_clip{
+                same_eye ? camera_history.srcViewToClipMatrixPrev : other_eye_camera.srcViewToClipMatrix};
+            const glm::mat4 clip_to_prev_clip{prev_view_to_clip * world_to_prev_view * clip_to_world};
+            const auto finite = [](const glm::mat4& matrix) {
+                for (int i = 0; i < 16; ++i) {
+                    if (!std::isfinite(glm::value_ptr(matrix)[i])) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (finite(clip_to_prev_clip)) {
+                input.clip_to_prev_clip = clip_to_prev_clip;
+                input.motion_from_same_eye = same_eye;
+            }
+
+            // The other eye as it was rendered in the previous frame, and that camera moved to where the eye is now.
+            const glm::dmat4 other_view_to_clip{other_eye_camera.srcViewToClipMatrix};
+            const glm::dmat4 other_view_to_world{other_eye_camera.srcViewToWorldMatrix};
+            glm::dmat4 other_view_to_world_attached = other_view_to_world;
+            other_view_to_world_attached[3] = glm::dvec4{camera.destViewToWorldMatrix[3]};
+            const glm::dmat4 world_to_clip = glm::inverse(clip_to_world);
+            const glm::dmat4 other_clip_to_view = glm::inverse(other_view_to_clip);
+            const glm::mat4 clip_to_other{other_view_to_clip * glm::inverse(other_view_to_world) * clip_to_world};
+            const glm::mat4 other_to_clip{world_to_clip * other_view_to_world * other_clip_to_view};
+            const glm::mat4 other_to_clip_attached{world_to_clip * other_view_to_world_attached * other_clip_to_view};
+            if (finite(clip_to_other) && finite(other_to_clip) && finite(other_to_clip_attached)) {
+                input.frame = vr->get_render_frame_count();
+                input.clip_to_other = clip_to_other;
+                input.other_to_clip = other_to_clip;
+                input.other_to_clip_attached = other_to_clip_attached;
+            }
+
+            edge_depth_active = m_afw_edge_depth.evaluate(vr->d3d12Renderer, cmdList, nEye, input,
+                s_CurrentEyeFrameBuffer.depth, s_CurrentEyeFrameBuffer.motionVectors);
+        }
+
         params.InCmdList = cmdList;
         params.InEyeFrameBuffer = &s_CurrentEyeFrameBuffer;
         params.InUIColorAlpha = NULL;
@@ -4982,6 +5269,33 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         params.UseUINT64 = vr->is_use_uint64();
         params.ShadingRate = vr->get_framewarp_shading_rate();
         EvaluateFrameWarp(params);
+        record(otherEyeFrameBuffer.color, AFWRecorder::WARPED);
+
+        if (edge_depth_active && !params.Debug && params.Mode == CombinedWarping &&
+            params.ShadingRate == ShadingRate::ShadingRate_1X1)
+        {
+            const auto& camera = vr->cameraData[nEye];
+            const glm::dmat4 rendered_view_to_clip{camera.srcViewToClipMatrix};
+            const glm::dmat4 warped_view_to_clip{camera.destViewToClipMatrix};
+            const glm::mat4 warped_to_rendered{rendered_view_to_clip * glm::inverse(glm::dmat4{camera.srcViewToWorldMatrix}) *
+                glm::dmat4{camera.destViewToWorldMatrix} * glm::inverse(warped_view_to_clip)};
+
+            const auto& other_eye_camera = vr->cameraData[nEye == EyeLeft ? EyeRight : EyeLeft];
+            AFWObjectMotion::HistoryMotion history_motion{};
+            const bool has_history_motion = vr->is_ghosting_fix_enabled() && vr->is_fix_object_motion_vector() &&
+                m_afw_object_motion.find_history_motion(vr->d3d12Renderer, cmdList, nEye, other_eye_camera.srcViewToWorldMatrix,
+                    other_eye_camera.srcViewToClipMatrix, history_motion);
+            const glm::mat4 space_to_warped{warped_view_to_clip * glm::inverse(glm::dmat4{camera.destViewToWorldMatrix}) * history_motion.space_to_world};
+
+            const bool repaired = m_afw_edge_depth.fill_gaps(vr->d3d12Renderer, cmdList, nEye, s_CurrentEyeFrameBuffer, otherEyeFrameBuffer, warped_to_rendered,
+                camera.srcViewToClipMatrix[3][2],
+                camera.srcViewToClipMatrix[0][0] * 0.5f * (float)eyeFrameBuffer.color.pTexture->GetDesc().Width,
+                has_history_motion ? &history_motion : nullptr, space_to_warped);
+            if (repaired) {
+                m_afw_recorder.set_repaired();
+            }
+        }
+        record(otherEyeFrameBuffer.color, AFWRecorder::REPAIRED);
     }
 
     if (vr->mDebug3 && vr->is_fix_object_motion_vector() && vr->rawVelocityDesc[nEye].pTexture) {
@@ -6836,6 +7150,7 @@ bool D3D12Component::setup() {
         FrameWarpInitParams params = {vr->get_hmd_width(), vr->get_hmd_height(), backbuffer_desc.Format};
         spdlog::info("[VR] Before InitFrameWarp");
         m_eyeFrameBuffers = InitFrameWarp(params);
+        vrmod::fix_afw_working_size(vr->get_hmd_width(), vr->get_hmd_height());
         spdlog::info("[VR] After InitFrameWarp");
         spdlog::info("[VR] m_eyeFrameBuffers[0]: {} ", (void*)m_eyeFrameBuffers.eyeFrameBuffers->color.pTexture);
         lastSize[0] = vr->get_hmd_width();

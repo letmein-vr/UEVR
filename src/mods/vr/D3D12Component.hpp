@@ -30,6 +30,9 @@
 
 #include "PDAFWPlugin.h"
 #include "NativeOpenXRArrayPolicy.hpp"
+#include "AFWEdgeDepth.hpp"
+#include "AFWObjectMotion.hpp"
+#include "AFWRecorder.hpp"
 
 class VR;
 namespace uevr::dispatch_movie { struct Frame; }
@@ -42,6 +45,9 @@ namespace vrmod {
 class D3D12Component {
 public:
     EyeFrameBuffers m_eyeFrameBuffers;
+    AFWEdgeDepth m_afw_edge_depth{};
+    AFWObjectMotion m_afw_object_motion{};
+    AFWRecorder m_afw_recorder{};
 
 public:
     D3D12Component() 
