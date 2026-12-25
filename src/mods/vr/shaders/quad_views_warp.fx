@@ -69,7 +69,18 @@ float3 ray(float3 forward, float3 right, float3 up, float4 lens, float2 uv)
     return forward + right * ((ndc.x - lens.z) / lens.x) + up * ((ndc.y - lens.w) / lens.y);
 }
 // The picture on a scope's lens is new every frame, though the lens itself hardly moves.
-bool glass_at(bool a, float2 uv) { return Moves.Load(int3(int2(column(a)) + clamp(texel_of(a, uv), int2(0, 0), int2(DEPTH_SIZE) - 1), 0)).w > 0.5; }
+// Nought: not on a lens. Else 4 and how far beyond the lens's middle it is along the tube (cm), as measured in that very picture: a gun that moves
+// takes nothing away from it. Ten more in the middle half of the lens, where there is no tube, only the aiming mark standing before the lens.
+float glass_mark(bool a, float2 uv) { return Moves.Load(int3(int2(column(a)) + clamp(texel_of(a, uv), int2(0, 0), int2(DEPTH_SIZE) - 1), 0)).w; }
+float glass_at(bool a, float2 uv) { const float w = glass_mark(a, uv); return w > 10.0 ? w - 10.0 : w; }
+// Is this place of the new picture on the tube's side of the step at the lens's edge? The depths reach a texel or two beyond a thing: there the tube's distance has the lens's
+// colour, which would come out as dots on the inside of the tube. A lens is nearly flat, the step to the tube is a millimetre or more.
+bool lens_ends(float2 uv, float here)
+{
+    const float2 t = 2.0 / DEPTH_SIZE;
+    const float4 m = float4(glass_at(false, uv + float2(t.x, 0.0)), glass_at(false, uv - float2(t.x, 0.0)), glass_at(false, uv + float2(0.0, t.y)), glass_at(false, uv - float2(0.0, t.y)));
+    return max(max(m.x, m.y), max(m.z, m.w)) - here > 0.05;
+}
 float3 drift_at(bool a, int2 p) { return Moves.Load(int3(int2(column(a)) + clamp(p, int2(0, 0), int2(DEPTH_SIZE) - 1), 0)).xyz; }
 // xy: where in the view, z: how far.
 float3 seen_from(float3 forward, float3 right, float3 up, float4 lens, float3 offset)
@@ -270,7 +281,8 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
     const Found b = find(false, target, sb.z != 0.0 ? sb.xy : target, sb.z);
     const bool old = USE_A && gone(a, moves(true, a.uv)), good_a = a.off <= GOOD && !old, good_b = b.off <= GOOD;
 
-    const bool glass = good_b && glass_at(false, b.uv);
+    const float lens_b = good_b ? glass_mark(false, b.uv) : 0.0;
+    const bool glass = lens_b > 0.5;
     bool from_a = false;
     int kind = -1;
     float2 uv = target;
@@ -283,7 +295,8 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
         from_a = before_all || goes_on(a, b) || ((b.z >= HAND || other || (Tint > -0.5 && !nearer && !moves(true, a.uv))) && !moves(false, b.uv) && (!nearer || other));
         // What stood at that edge may have moved since: rather the new picture, where it has no edge itself.
         [branch] if (from_a && !other && b.z < a.z * (1.0 + NEARER) && at_edge(true, a.uv, 1)) { from_a = at_edge(false, b.uv, 1) || at_edge(false, b.uv, 2); }
-        if (glass && !before_all) { from_a = false; }
+        // The lens is always the newest picture's. But the inside of the tube just before it, which the other eye cannot see, is not lens.
+        [branch] if (glass && !before_all) { const float lens_a = glass_at(true, a.uv); from_a = lens_b < 10.0 && ((lens_a > 0.5 ? lens_a < lens_b - 0.03 : a.z < b.z) || lens_ends(b.uv, lens_b)); }
         kind = from_a ? 0 : 1;
     }
     else if (good_a) { from_a = true; kind = 0; }
@@ -467,16 +480,18 @@ float3 own_of_either(float2 at, float d, float other, float2 move)
     return (any(off.xy != 0.0) || off.z > 0.5) && all(behind.xy == 0.0) && behind.z < 0.5 ? float3(0.0, 0.0, off.z > 0.5 ? 0.0 : off.z) : off;
 }
 // Is a place on the lens of a scope that shows a picture, or on one of the two of binoculars?
-bool on_glass(float2 at, float d)
+// Nought: no. Else 4 and how far beyond its middle, along the tube; ten more in the middle half of it.
+float lens_mark(float along, float beside) { return along + (beside < Glass.w * Glass.w * 0.25 ? 14.0 : 4.0); }
+float on_glass(float2 at, float d)
 {
-    if (Glass.w <= 0.0) { return false; }
+    if (Glass.w <= 0.0) { return 0.0; }
     const float z = d > 0.0 ? Near / d : 1.0e7;
     const float3 off = float3((at * float2(2.0, -2.0) + float2(-1.0, 1.0) - Shift) / Lens * z, z) - Glass.xyz;
     // As wide as the glass, a little way along the tube: the tube around it is a part of the gun like any other.
     const float3 barrel = float3(Barrel, Barrel2), other = off - Second;
     const float along = dot(off, barrel), along_other = dot(other, barrel);
-    return (abs(along) < 3.0 && dot(off, off) - along * along < Glass.w * Glass.w) ||
-        (abs(along_other) < 3.0 && dot(other, other) - along_other * along_other < Glass.w * Glass.w);
+    if (abs(along) < 3.0 && dot(off, off) - along * along < Glass.w * Glass.w) { return lens_mark(along, dot(off, off) - along * along); }
+    return abs(along_other) < 3.0 && dot(other, other) - along_other * along_other < Glass.w * Glass.w ? lens_mark(along_other, dot(other, other) - along_other * along_other) : 0.0;
 }
 // The nearest of the texels around.
 float nearest_at(int2 at, out int2 which)
@@ -505,7 +520,7 @@ void DepthComputeShader(uint3 id : SV_DispatchThreadID)
     const float nearest = nearest_at(int2(id.xy), which);
     OurDepth[int2(id.xy) + To] = nearest;
     float3 drift = 0.0;
-    const float glass = on_glass((float2(which) + 0.5 - Shake) / float2(Size), nearest) ? 1.0 : 0.0;
+    const float glass = on_glass((float2(which) + 0.5 - Shake) / float2(Size), nearest);
     [branch] if (any(MoveScale != 0.0))
     {
         const float2 at = (float2(which) + 0.5 - Shake) / float2(Size);
@@ -530,7 +545,7 @@ void MoveComputeShader(uint3 id : SV_DispatchThreadID)
     const float2 units = float2(MoveSize) / float2(Size) / MoveScale;
     // The world in a scope moves without the game telling anyone, and its older pictures smeared over the new one. As if it had
     // come from outside the view, the upscaler has no older one to mix in.
-    if (on_glass(at, d)) { DlssMove[p] = 4.0 * float2(Size) * units; return; }
+    if (on_glass(at, d) > 0.5) { DlssMove[p] = 4.0 * float2(Size) * units; return; }
     if (More <= 0.0) { DlssMove[p] = move; return; }
     const float3 off = own_of_either(at, d, GameDepth.Load(int3(texel + From, 0)), move);
     float2 right = move + off.xy * More * units;
