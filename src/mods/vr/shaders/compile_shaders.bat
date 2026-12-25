@@ -48,6 +48,14 @@ call :CompileShader quad_views_warp vs WarpVertexShader
 call :CompileShader quad_views_warp ps WarpPixelShader
 call :CompileShader quad_views_warp cs DepthComputeShader
 call :CompileShader quad_views_warp cs MoveComputeShader
+call :CompileShader afw_edge_depth cs EdgeDepth
+call :CompileShader afw_fill_gaps cs FillGaps
+call :CompileShader afw_fill_gaps cs FindArrivals
+call :CompileShader afw_object_motion cs MotionTiles
+call :CompileShader afw_object_motion cs SpreadTiles
+call :CompileShader afw_object_motion cs FixMotion
+call :CompileShader afw_object_motion cs HistoryMotion
+call :CompileShader afw_history_tiles cs HistoryTiles
 
 if %error% == 0 (
     echo Shaders compiled ok

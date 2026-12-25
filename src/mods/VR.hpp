@@ -66,6 +66,22 @@ public:
     TextureDesc depthDesc[2]{{}, {}};
     TextureDesc motionVectorsDesc[2]{{}, {}};
 
+    // What part of depthDesc the game rendered and the DLSS jitter it was rendered with (render pixels).
+    struct RenderedDepth {
+        uint32_t width{};
+        uint32_t height{};
+        float jitter[2]{};
+    };
+    RenderedDepth afw_rendered_depth[2]{};
+    vrmod::AFWObjectMotion& get_afw_object_motion() { return m_d3d12.m_afw_object_motion; }
+    int32_t get_afw_edge_depth() const { return m_afw_edge_depth->value(); }
+
+    enum AFWEdgeDepthMode : int32_t {
+        AFW_EDGE_DEPTH_OFF = 0,
+        AFW_EDGE_DEPTH_ON = 1,
+        AFW_EDGE_DEPTH_REVERSED = 2,
+    };
+
     UINT renderSize[2] = {0, 0};
     UINT finalSize[2] = {1, 1};
     float mvScale[2] = {1.0, 1.0};
@@ -89,7 +105,9 @@ public:
     struct MatrixPair {
         Matrix4x4f curr;
         Matrix4x4f other;
+        glm::dvec3 origin{}; // view_matrix_origin_offset the two are relative to
     };
+    std::mutex render_view_mtx{}; // written by the game thread, read by the RHI thread: render_view_inv_matrix and the counts
     MatrixPair render_view_inv_matrix[2][3]{};
     MatrixPair render_projection_matrix[2]{};
     int last_update_matrix_frame_count[2] = {0, 0};
@@ -101,6 +119,7 @@ public:
     // fc8de10; kept in double so the subtraction happens before narrowing to float.
     glm::dvec3 view_matrix_origin_offset{};
 
+    glm::dvec3 camera_data_origin{}; // the one cameraData and cameraDataForMV are relative to
     int last_update_camera_data_frame_count = 0;
     void update_camera_data(int frame_count);
 
@@ -1673,6 +1692,14 @@ private:
     const ModSlider::Ptr m_fix_object_motion_range{ModSlider::create(generate_name("AFW_FixObjectMotionRange"), 0.0f, 10.0f, 3.0f)};
     const ModToggle::Ptr m_ultra_responsive{ModToggle::create(generate_name("AFW_UltraResponsive"), false)};
     const ModToggle::Ptr m_fix_moving_object_brightness_flickering{ModToggle::create(generate_name("AFW_FixMovingObjectBrightnessFlickering"), false)};
+    const ModCombo::Ptr m_afw_edge_depth{ModCombo::create(generate_name("AFW_EdgeDepth"),
+        {
+            "Off",
+            "On",
+            "On (reversed jitter, test)"
+        },
+        (int)AFW_EDGE_DEPTH_ON)
+    };
     const ModToggle::Ptr m_enable_sharpening{ModToggle::create(generate_name("AFW_EnableSharpening"), false)};
     const ModSlider::Ptr m_sharpness{ModSlider::create(generate_name("AFW_Sharpness"), 0.0f, 1.0f, 0.6f)};
     const ModToggle::Ptr m_framewarp_debug{ModToggle::create(generate_name("AFW_FramewarpDebug"), false)};
@@ -2265,6 +2292,7 @@ public:
             *m_fix_object_motion_range,
             *m_ultra_responsive,
             *m_fix_moving_object_brightness_flickering,
+            *m_afw_edge_depth,
             *m_enable_sharpening,
             *m_sharpness,
             *m_framewarp_shading_rate

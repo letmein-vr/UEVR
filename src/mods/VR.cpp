@@ -71,6 +71,7 @@
 #include "vr/CommandListHooks.hpp"
 #include "vr/DriverThreads.hpp"
 #include "vr/StallWatch.hpp"
+#include "vr/GameQueue.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -163,6 +164,11 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
             src.pTexture = depth;
             src.initialState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             vr->d3d12Renderer->Copy(InCmdList, vr->depthDesc[nEye], src);
+            unsigned int render_width = 0;
+            unsigned int render_height = 0;
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &render_width);
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &render_height);
+            vr->afw_rendered_depth[nEye] = {render_width, render_height, {vr->jitterOffset[0], vr->jitterOffset[1]}};
             if (motionVectors && vr->rawMVDesc[nEye].pTexture != motionVectors) {
                 vr->rawMVDesc[nEye].pTexture = motionVectors;
                 vr->rawMVDesc[nEye].initialState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -186,7 +192,35 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                     mvParams.IgnoreMotionThreshold = vr->get_ignore_motion_threshold();
                     mvParams.InUEVelocityPrev = &vr->rawVelocityDesc[nEyeOther];
                     mvParams.InDepthPrev = &vr->depthDesc[nEyeOther];
+
+                    // The correction needs the other eye to have seen the surface, and changes the velocity texture.
+                    auto& object_motion = vr->get_afw_object_motion();
+                    const auto edge_depth = vr->get_afw_edge_depth();
+                    const auto velocity = object_motion.keep_velocity(vr->d3d12Renderer, InCmdList, nEye, vr->rawVelocityDesc[nEye]);
                     vr->d3d12Renderer->CorrectMotionVectors(InCmdList, vr->rawMVDesc[nEye], mvParams);
+                    if (velocity != nullptr && edge_depth != VR::AFW_EDGE_DEPTH_OFF) {
+                        const auto jitter_sign = edge_depth == VR::AFW_EDGE_DEPTH_REVERSED ? -1.0f : 1.0f;
+                        const auto& other = vr->afw_rendered_depth[nEyeOther];
+                        vrmod::AFWObjectMotion::Input input{};
+                        input.eye = nEye;
+                        input.depth = &vr->depthDesc[nEye];
+                        input.velocity = velocity;
+                        input.motion_vectors = &vr->rawMVDesc[nEye];
+                        input.render_width = render_width;
+                        input.render_height = render_height;
+                        input.jitter[0] = vr->jitterOffset[0] * jitter_sign;
+                        input.jitter[1] = vr->jitterOffset[1] * jitter_sign;
+                        input.other_depth = &vr->depthDesc[nEyeOther];
+                        input.other_velocity = &object_motion.velocity(nEyeOther);
+                        input.other_render_width = other.width;
+                        input.other_render_height = other.height;
+                        input.other_jitter[0] = other.jitter[0] * jitter_sign;
+                        input.other_jitter[1] = other.jitter[1] * jitter_sign;
+                        input.motion_scale[0] = mvScale[0];
+                        input.motion_scale[1] = mvScale[1];
+                        input.camera = vr->cameraDataForMV[nEye];
+                        object_motion.evaluate(vr->d3d12Renderer, InCmdList, input);
+                    }
                     vr->d3d12Renderer->Copy(InCmdList, vr->motionVectorsDesc[nEye], vr->rawMVDesc[nEye]);
                 }
             } else {
@@ -417,6 +451,7 @@ void WINAPI hk_ID3D12GraphicsCommandList_ClearDepthStencilView(ID3D12GraphicsCom
                 src.pTexture = depth;
                 src.initialState = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
                 vr->d3d12Renderer->Copy(This, vr->depthDesc[nEye], src);
+                vr->afw_rendered_depth[nEye] = {}; // whole texture, jitter unknown
             }
         }
     }
@@ -9038,6 +9073,34 @@ void VR::update_camera_data(int frame_count) {
         EyeIndex nEye = (m_render_frame_count % 2 == m_left_eye_interval) ? EyeLeft : EyeRight;
         EyeIndex nEyeOther = (m_render_frame_count % 2 == m_left_eye_interval) ? EyeRight : EyeLeft;
 
+        MatrixPair view_to_world{};
+        {
+            std::scoped_lock _{render_view_mtx};
+            const auto lag = last_update_matrix_frame_count[nEye] - last_update_camera_data_frame_count;
+            view_to_world = render_view_inv_matrix[nEye][std::clamp(lag, 0, 2) / 2];
+        }
+
+        // The origin moves along with the player. The frames before have to move to the new one too, or everything looks
+        // as if it had jumped by the difference, over 100 m, since then.
+        if (view_to_world.origin != camera_data_origin) {
+            const auto offset = glm::vec4{glm::vec3{camera_data_origin - view_to_world.origin}, 0.0f};
+            const auto move = [&](glm::mat4& to_world, glm::mat4& to_view) {
+                if (to_world[3][3] != 0.0f) { // set before
+                    to_world[3] += offset;
+                    to_view = glm::inverse(to_world);
+                }
+            };
+            for (int i = 0; i < 2; ++i) {
+                move(cameraData[i].srcViewToWorldMatrix, cameraData[i].srcWorldToViewMatrix);
+                move(cameraData[i].destViewToWorldMatrix, cameraData[i].destWorldToViewMatrix);
+                move(cameraDataForMV[i].srcViewToWorldMatrix, cameraDataForMV[i].srcWorldToViewMatrix);
+                move(cameraDataForMV[i].srcViewToWorldMatrixPrev, cameraDataForMV[i].srcWorldToViewMatrixPrev);
+                move(cameraDataForMV[i].destViewToWorldMatrix, cameraDataForMV[i].destWorldToViewMatrix);
+                move(cameraDataForMV[i].destViewToWorldMatrixPrev, cameraDataForMV[i].destWorldToViewMatrixPrev);
+            }
+            camera_data_origin = view_to_world.origin;
+        }
+
         cameraDataForMV[nEye].srcWorldToViewMatrixPrev = cameraData[nEye].srcWorldToViewMatrix;
         cameraDataForMV[nEye].srcViewToWorldMatrixPrev = cameraData[nEye].srcViewToWorldMatrix;
         cameraDataForMV[nEye].srcViewToClipMatrixPrev = cameraData[nEye].srcViewToClipMatrix;
@@ -9053,13 +9116,10 @@ void VR::update_camera_data(int frame_count) {
         cameraDataForMV[nEyeOther].destViewToClipMatrixPrev = cameraData[nEye].srcViewToClipMatrix;
         cameraDataForMV[nEyeOther].destClipToViewMatrixPrev = cameraData[nEye].srcClipToViewMatrix;
 
-        auto offset = last_update_matrix_frame_count[nEye] - last_update_camera_data_frame_count;
-        offset = std::clamp(offset, 0, 2) / 2;
-
         cameraData[nEye].camWorldToViewMatrix = glm::mat4(); // not used
         cameraData[nEye].camViewToWorldMatrix = glm::mat4(); // not used
-        cameraData[nEye].destViewToWorldMatrix = render_view_inv_matrix[nEye][offset].other;
-        cameraData[nEye].srcViewToWorldMatrix = render_view_inv_matrix[nEye][offset].curr;
+        cameraData[nEye].destViewToWorldMatrix = view_to_world.other;
+        cameraData[nEye].srcViewToWorldMatrix = view_to_world.curr;
         cameraData[nEye].destWorldToViewMatrix = glm::inverse(cameraData[nEye].destViewToWorldMatrix);
         cameraData[nEye].srcWorldToViewMatrix = glm::inverse(cameraData[nEye].srcViewToWorldMatrix);
 
@@ -9269,6 +9329,19 @@ void VR::on_present() {
 
     update_camera_data(m_render_frame_count);
 
+    // From before the wait for the headset until UEVR's copies are submitted, in every rendering method.
+    const bool hold_game_queue = g_framework->is_dx12();
+    if (hold_game_queue) {
+        vrmod::GameQueue::get().install(g_framework->get_d3d12_hook()->get_command_queue());
+        vrmod::GameQueue::get().begin_present();
+    }
+    utility::ScopeGuard game_queue_guard{[&]() {
+        if (hold_game_queue) {
+            const auto& hook = g_framework->get_d3d12_hook();
+            vrmod::GameQueue::get().end_present(hook->get_device(), hook->get_command_queue());
+        }
+    }};
+
     const auto renderer = g_framework->get_renderer_type();
     vr::EVRCompositorError e = vr::EVRCompositorError::VRCompositorError_None;
 
@@ -9364,6 +9437,16 @@ void VR::on_post_present() {
     const auto completed_present_frame = m_frame_count;
     pacing_post_present.data().domain = completed_present_frame >= 0 ? utility::pacing::Domain::uevr_render : utility::pacing::Domain::unknown;
     pacing_post_present.data().frame = completed_present_frame;
+    if (is_using_afw()) {
+        // Each Present has to move on to the other eye. If it does not, the next frame is warped with the wrong eye's camera.
+        static uint32_t presents = 0, wrong_eye = 0;
+        presents++;
+        wrong_eye += (completed_present_frame - m_render_frame_count) % 2 == 0 ? 1 : 0;
+        if (presents == 1000) {
+            SPDLOG_INFO("[AFW] Frame order: {} of the last {} frames did not switch eyes", wrong_eye, presents);
+            presents = wrong_eye = 0;
+        }
+    }
     m_render_frame_count = completed_present_frame;
     if (m_fake_stereo_hook != nullptr) {
         m_fake_stereo_hook->observe_native_frame_present(completed_present_frame);
@@ -9665,6 +9748,15 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     //m_use_uint64->draw("Use UINT64");
                     m_clear_before_framewarp->draw("Clear Before Framewarp");
                     m_framewarp_debug->draw("Debug Framewarp");
+                    ImGui::Spacing();
+                    m_afw_edge_depth->draw("Edge Depth");
+                    ImGui::TextWrapped("Gives AFW depth at full image resolution. Meant to reduce broken lines beside hands and weapons.");
+                    if (ImGui::Button("Record Frames")) {
+                        m_d3d12.m_afw_recorder.request();
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(m_d3d12.m_afw_recorder.status());
+                    ImGui::TextWrapped("Saves 24 frames (about 4 GB) to the game's UEVR folder, for finding AFW image errors.");
                     ImGui::Spacing();
                     m_enable_sharpening->draw("Enable Sharpening");
                     m_sharpness->draw("Sharpness");
