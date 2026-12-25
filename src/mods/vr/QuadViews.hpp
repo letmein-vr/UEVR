@@ -181,7 +181,7 @@ struct DrawnFrame { uint32_t frame{}; Layout layout{}; std::array<Rect, 2> windo
     // The same four views when each was last drawn, and in which frame: what the engine compares this frame with.
     std::array<WarpView, VIEW_COUNT> before{}; std::array<std::optional<uint32_t>, VIEW_COUNT> drawn_before{};
     std::array<double, 3> last_body{}; // In the frame before this one, whichever eye that drew.
-    std::array<double, 7> glass{}; }; // A picture shown on a scope's lens: its middle, how wide it is and where it points. Nought: none.
+    std::array<double, 10> glass{}; }; // A picture shown on a scope's lens: its middle, how wide it is, where it points, and the way to a second lens. Nought: none.
 
 // "x y z reach" of a scope's lens in the world, from the scripts, on the game's thread.
 void set_glass(const char* text);
@@ -249,7 +249,7 @@ public:
     void set_pose(uint32_t view, const Pose& pose) { m_pose[eye_of(view)] = pose; m_has_pose[eye_of(view)] = true; }
     void set_body(const std::array<double, 3>& place) { m_body = place; m_has_body = true; }
     // The scripts say where, each frame that a scope shows its picture, once the gun is placed.
-    void set_glass(const std::array<double, 7>& glass) { m_glass = glass; }
+    void set_glass(const std::array<double, 10>& glass) { m_glass = glass; }
     const Pose* pose(uint32_t view) const { return m_has_pose[eye_of(view)] ? &m_pose[eye_of(view)] : nullptr; }
     // The window is placed with the eye's whole projection, and both of its views use the same one.
     Matrix projection(uint32_t view, const Matrix& whole, Point gaze_tangents) {
@@ -269,7 +269,7 @@ private:
     std::array<double, 3> m_body{};
     std::optional<std::array<double, 3>> m_last_body{};
     bool m_has_body{};
-    std::array<double, 7> m_glass{};
+    std::array<double, 10> m_glass{};
     std::array<WarpView, VIEW_COUNT> m_views{}, m_before{};
     std::array<std::optional<uint32_t>, VIEW_COUNT> m_drawn_before{};
     std::array<bool, 2> m_has_pose{};

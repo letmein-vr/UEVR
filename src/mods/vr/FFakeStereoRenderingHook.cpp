@@ -49713,7 +49713,8 @@ bool VRRenderTargetManager_Special::AllocateRenderTargetTexture(uint32_t Index, 
 }
 
 void uevr::quad_views::set_glass(const char* text) {
-    std::array<double, 7> glass{};
-    if (std::sscanf(text, "%lf %lf %lf %lf %lf %lf %lf", &glass[0], &glass[1], &glass[2], &glass[3], &glass[4], &glass[5], &glass[6]) != 7 || !(glass[3] > 0 && glass[3] < 20)) { glass = {}; }
+    std::array<double, 10> glass{};
+    const int got = std::sscanf(text, "%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &glass[0], &glass[1], &glass[2], &glass[3], &glass[4], &glass[5], &glass[6], &glass[7], &glass[8], &glass[9]);
+    if ((got != 7 && got != 10) || !(glass[3] > 0 && glass[3] < 20)) { glass = {}; } // Three more: a second lens, seen from the first.
     quad_view_hooks::g_frame.set_glass(glass);
 }

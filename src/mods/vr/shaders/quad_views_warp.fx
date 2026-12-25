@@ -369,13 +369,14 @@ cbuffer Copy : register(b0, space1)
     float4 Glass;               // The lens of a scope that shows a picture: right, up, ahead, how wide it is (nought: none).
     float2 Shift;               // Of the projection.
     float2 Barrel; float Barrel2; // Where the scope points, likewise. (Three at once would begin a new row.)
+    float3 Second;              // From that lens to a second one beside it, as binoculars have. Nought: none.
 };
 Texture2D<float> GameDepth : register(t0, space1);
 Texture2D<float2> GameMove : register(t1, space1);
 RWTexture2D<float> OurDepth : register(u0, space1);
 RWTexture2D<float4> OurMove : register(u1, space1);   // A thing's own movement in a frame, over its distance; right and up. z: on top of the player's.
 RWTexture2D<float2> DlssMove : register(u2, space1);
-#define CopyRS "RootConstants(num32BitConstants = 49, b0, space = 1), DescriptorTable(SRV(t0, space = 1, numDescriptors = 2), UAV(u0, space = 1, numDescriptors = 3))"
+#define CopyRS "RootConstants(num32BitConstants = 52, b0, space = 1), DescriptorTable(SRV(t0, space = 1, numDescriptors = 2), UAV(u0, space = 1, numDescriptors = 3))"
 
 // The movement has a texel for every texel of the depth, or for every pixel DLSS makes of them, and then it is the nearest thing's around.
 #define FINE (any(MoveSize != Size))
@@ -465,15 +466,17 @@ float3 own_of_either(float2 at, float d, float other, float2 move)
     const float3 behind = own(at, other, move);
     return (any(off.xy != 0.0) || off.z > 0.5) && all(behind.xy == 0.0) && behind.z < 0.5 ? float3(0.0, 0.0, off.z > 0.5 ? 0.0 : off.z) : off;
 }
-// Is a place on the lens of a scope that shows a picture?
+// Is a place on the lens of a scope that shows a picture, or on one of the two of binoculars?
 bool on_glass(float2 at, float d)
 {
     if (Glass.w <= 0.0) { return false; }
     const float z = d > 0.0 ? Near / d : 1.0e7;
     const float3 off = float3((at * float2(2.0, -2.0) + float2(-1.0, 1.0) - Shift) / Lens * z, z) - Glass.xyz;
     // As wide as the glass, a little way along the tube: the tube around it is a part of the gun like any other.
-    const float along = dot(off, float3(Barrel, Barrel2));
-    return abs(along) < 3.0 && dot(off, off) - along * along < Glass.w * Glass.w;
+    const float3 barrel = float3(Barrel, Barrel2), other = off - Second;
+    const float along = dot(off, barrel), along_other = dot(other, barrel);
+    return (abs(along) < 3.0 && dot(off, off) - along * along < Glass.w * Glass.w) ||
+        (abs(along_other) < 3.0 && dot(other, other) - along_other * along_other < Glass.w * Glass.w);
 }
 // The nearest of the texels around.
 float nearest_at(int2 at, out int2 which)
