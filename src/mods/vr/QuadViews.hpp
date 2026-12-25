@@ -180,7 +180,11 @@ struct WarpView { Pose pose{}; Matrix lens{}; std::array<double, 3> body{}; }; /
 struct DrawnFrame { uint32_t frame{}; Layout layout{}; std::array<Rect, 2> windows{}; std::optional<uint32_t> eye{}; std::array<WarpView, VIEW_COUNT> views{}; bool both_centres{};
     // The same four views when each was last drawn, and in which frame: what the engine compares this frame with.
     std::array<WarpView, VIEW_COUNT> before{}; std::array<std::optional<uint32_t>, VIEW_COUNT> drawn_before{};
-    std::array<double, 3> last_body{}; }; // In the frame before this one, whichever eye that drew.
+    std::array<double, 3> last_body{}; // In the frame before this one, whichever eye that drew.
+    std::array<double, 7> glass{}; }; // A picture shown on a scope's lens: its middle, how wide it is and where it points. Nought: none.
+
+// "x y z reach" of a scope's lens in the world, from the scripts, on the game's thread.
+void set_glass(const char* text);
 
 // ---- Which frame is being presented ----
 // UEVR's own count is read while the next frame is already starting, and now and then it is read just before that:
@@ -221,6 +225,7 @@ public:
         if (m_active) { for (uint32_t i = 0; i < view_count(); ++i) { m_before[view(i)] = m_views[view(i)]; m_drawn_before[view(i)] = m_frame; } }
         m_last_body = m_begun && m_frame + 1 == frame && m_has_body ? std::optional{m_body} : std::nullopt;
         m_has_body = false;
+        m_glass = {};
         m_begun = true;
         m_frame = frame;
         m_has_pose = {};
@@ -243,6 +248,8 @@ public:
     // The camera of an eye is worked out once, for its outer view: working it out also moves the player.
     void set_pose(uint32_t view, const Pose& pose) { m_pose[eye_of(view)] = pose; m_has_pose[eye_of(view)] = true; }
     void set_body(const std::array<double, 3>& place) { m_body = place; m_has_body = true; }
+    // The scripts say where, each frame that a scope shows its picture, once the gun is placed.
+    void set_glass(const std::array<double, 7>& glass) { m_glass = glass; }
     const Pose* pose(uint32_t view) const { return m_has_pose[eye_of(view)] ? &m_pose[eye_of(view)] : nullptr; }
     // The window is placed with the eye's whole projection, and both of its views use the same one.
     Matrix projection(uint32_t view, const Matrix& whole, Point gaze_tangents) {
@@ -253,7 +260,7 @@ public:
         return m_views[view].lens = window_projection(whole, m_window[eye], m_layout.eye_w, m_layout.eye_h);
     }
     const Rect& window(uint32_t eye) const { return m_window[eye & 1]; }
-    DrawnFrame drawn() const { return {m_frame, m_layout, m_window, m_one_eye ? std::optional{m_eye} : std::nullopt, m_views, m_both_centres, m_before, m_drawn_before, m_last_body.value_or(m_body)}; }
+    DrawnFrame drawn() const { return {m_frame, m_layout, m_window, m_one_eye ? std::optional{m_eye} : std::nullopt, m_views, m_both_centres, m_before, m_drawn_before, m_last_body.value_or(m_body), m_glass}; }
 private:
     bool m_begun{}, m_active{}, m_one_eye{}, m_both_centres{};
     uint32_t m_frame{}, m_eye{};
@@ -262,6 +269,7 @@ private:
     std::array<double, 3> m_body{};
     std::optional<std::array<double, 3>> m_last_body{};
     bool m_has_body{};
+    std::array<double, 7> m_glass{};
     std::array<WarpView, VIEW_COUNT> m_views{}, m_before{};
     std::array<std::optional<uint32_t>, VIEW_COUNT> m_drawn_before{};
     std::array<bool, 2> m_has_pose{};

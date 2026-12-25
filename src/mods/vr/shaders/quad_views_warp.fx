@@ -38,7 +38,7 @@ cbuffer Constants : register(b0)
 
 Texture2D<float4> Pictures : register(t0);
 Texture2D<float> Depths : register(t1);
-Texture2D<float4> Moves : register(t2); // How things move by themselves, in a frame and over their distance; right and up. z: 1 carried along by the player, and this on top; 0.25 near by, and the player stood: nobody knows.
+Texture2D<float4> Moves : register(t2); // How things move by themselves, in a frame and over their distance; right and up. z: 1 carried along by the player, and this on top; 0.25 near by, and the player stood: nobody knows. w: 1 on the lens of a scope that shows a picture.
 Texture2D<float4> SeedsA : register(t3); // Where in the source, distance from the target (negative: a stretched cell).
 Texture2D<float4> SeedsB : register(t4);
 SamplerState Linear : register(s0);
@@ -68,6 +68,8 @@ float3 ray(float3 forward, float3 right, float3 up, float4 lens, float2 uv)
     const float2 ndc = uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
     return forward + right * ((ndc.x - lens.z) / lens.x) + up * ((ndc.y - lens.w) / lens.y);
 }
+// The picture on a scope's lens is new every frame, though the lens itself hardly moves.
+bool glass_at(bool a, float2 uv) { return Moves.Load(int3(int2(column(a)) + clamp(texel_of(a, uv), int2(0, 0), int2(DEPTH_SIZE) - 1), 0)).w > 0.5; }
 float3 drift_at(bool a, int2 p) { return Moves.Load(int3(int2(column(a)) + clamp(p, int2(0, 0), int2(DEPTH_SIZE) - 1), 0)).xyz; }
 // xy: where in the view, z: how far.
 float3 seen_from(float3 forward, float3 right, float3 up, float4 lens, float3 offset)
@@ -268,6 +270,7 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
     const Found b = find(false, target, sb.z != 0.0 ? sb.xy : target, sb.z);
     const bool old = USE_A && gone(a, moves(true, a.uv)), good_a = a.off <= GOOD && !old, good_b = b.off <= GOOD;
 
+    const bool glass = good_b && glass_at(false, b.uv);
     bool from_a = false;
     int kind = -1;
     float2 uv = target;
@@ -280,6 +283,7 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
         from_a = before_all || goes_on(a, b) || ((b.z >= HAND || other || (Tint > -0.5 && !nearer && !moves(true, a.uv))) && !moves(false, b.uv) && (!nearer || other));
         // What stood at that edge may have moved since: rather the new picture, where it has no edge itself.
         [branch] if (from_a && !other && b.z < a.z * (1.0 + NEARER) && at_edge(true, a.uv, 1)) { from_a = at_edge(false, b.uv, 1) || at_edge(false, b.uv, 2); }
+        if (glass && !before_all) { from_a = false; }
         kind = from_a ? 0 : 1;
     }
     else if (good_a) { from_a = true; kind = 0; }
@@ -301,7 +305,7 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
     {
         uv = from_a ? a.uv : b.uv;
         float2 before;
-        [branch] if (USE_A && !from_a && good_b && (b.z < HAND || moves(false, b.uv)) && seen_before(b, before)) { uv = before; from_a = true; kind = 5; }
+        [branch] if (USE_A && !from_a && good_b && !glass && (b.z < HAND || moves(false, b.uv)) && seen_before(b, before)) { uv = before; from_a = true; kind = 5; }
     }
     else
     {
@@ -362,13 +366,16 @@ cbuffer Copy : register(b0, space1)
     float Near; float More; int2 MoveSize;     // More: how many frames of a thing's own movement DLSS is not told of.
     float4 Then0, Then1, Then2; // From this picture and distance to where it was in the last one: (x, y, 1) * distance, 1.
     float4 Walked1, Walked2;    // The player's way in one frame and since the last picture, as the last one sees it.
+    float4 Glass;               // The lens of a scope that shows a picture: right, up, ahead, how wide it is (nought: none).
+    float2 Shift;               // Of the projection.
+    float2 Barrel; float Barrel2; // Where the scope points, likewise. (Three at once would begin a new row.)
 };
 Texture2D<float> GameDepth : register(t0, space1);
 Texture2D<float2> GameMove : register(t1, space1);
 RWTexture2D<float> OurDepth : register(u0, space1);
 RWTexture2D<float4> OurMove : register(u1, space1);   // A thing's own movement in a frame, over its distance; right and up. z: on top of the player's.
 RWTexture2D<float2> DlssMove : register(u2, space1);
-#define CopyRS "RootConstants(num32BitConstants = 40, b0, space = 1), DescriptorTable(SRV(t0, space = 1, numDescriptors = 2), UAV(u0, space = 1, numDescriptors = 3))"
+#define CopyRS "RootConstants(num32BitConstants = 49, b0, space = 1), DescriptorTable(SRV(t0, space = 1, numDescriptors = 2), UAV(u0, space = 1, numDescriptors = 3))"
 
 // The movement has a texel for every texel of the depth, or for every pixel DLSS makes of them, and then it is the nearest thing's around.
 #define FINE (any(MoveSize != Size))
@@ -405,6 +412,22 @@ bool carried_around(float2 at, float d)
     }
     return false;
 }
+// At a seam between two parts of a gun the movement may be the other part's, which at a run is pixels off for this one's distance.
+// If it fits a distance close by far better, it is that one's.
+float2 beside_rim(float2 at, float2 there, float2 besides)
+{
+    float least = dot(besides, besides) * 0.1;
+    [loop] for (int i = 0; i < 24; ++i)
+    {
+        const int2 step = int2((i + (i > 11)) % 5, (i + (i > 11)) / 5) - 2;
+        const float e = GameDepth.Load(int3(clamp(int2(at * float2(Size) + Shake) + step, 0, Size - 1) + From, 0));
+        const float3 c = then_of(at, e) - Walked1.xyz;
+        if (Near >= ARM * e || c.z <= 1.0) { continue; }
+        const float2 other = there - texels_from(at, c);
+        if (dot(other, other) < least) { least = dot(other, other); besides = other; }
+    }
+    return dot(besides, besides) > UNSURE ? besides : 0.0;
+}
 float3 own(float2 at, float d, float2 move)
 {
     const float3 q = then_of(at, d), c = q - Walked1.xyz;
@@ -416,14 +439,22 @@ float3 own(float2 at, float d, float2 move)
     const float unknown = !walking && Near < ARM * d ? 0.25 : 0.0;
     if (q.z <= 1.0) { return float3(0.0, 0.0, unknown); }
     const float2 there = in_texels(move), off = there - texels_from(at, q);
+    // The game writes no movement larger than the view itself: at a run, a stock at the cheek goes further than that. What is cut
+    // off there says nothing, but only what the player carries is so near and so fast.
+    if (Near < ARM * d && walking && any(abs(there) > 0.97 * float2(Size))) { return float3(0.0, 0.0, 1.0); }
     const bool still = dot(off, off) <= UNSURE || any(abs(off) >= 400.0);
     [branch] if (Near < REACH * d && c.z > 1.0 && walking)
     {
         const float2 besides = there - texels_from(at, c);
         const float a = dot(besides, besides), b = dot(off, off);
         bool carried = a < b && !still;
-        [branch] if (Near < ARM * d) { carried = b > LITTLE || a <= UNSURE || carried_around(at, d); }
-        if (carried) { return float3(a > UNSURE ? besides : 0.0, 1.0); }
+        [branch] if (Near < ARM * d)
+        {
+            carried = b > LITTLE || a <= UNSURE;
+            // A rim, or a lens, for which the game has written the movement of what is behind it. Texels off, that is: a little may be its own.
+            if (!carried && carried_around(at, d)) { if (a > 256.0) { return float3(0.0, 0.0, 1.0); } carried = true; }
+        }
+        if (carried) { return float3(a > UNSURE ? (a > 4.0 && Near < ARM * d ? beside_rim(at, there, besides) : besides) : 0.0, 1.0); }
     }
     return float3(still ? 0.0 : off, unknown);
 }
@@ -433,6 +464,16 @@ float3 own_of_either(float2 at, float d, float other, float2 move)
     const float3 off = own(at, d, move);
     const float3 behind = own(at, other, move);
     return (any(off.xy != 0.0) || off.z > 0.5) && all(behind.xy == 0.0) && behind.z < 0.5 ? float3(0.0, 0.0, off.z > 0.5 ? 0.0 : off.z) : off;
+}
+// Is a place on the lens of a scope that shows a picture?
+bool on_glass(float2 at, float d)
+{
+    if (Glass.w <= 0.0) { return false; }
+    const float z = d > 0.0 ? Near / d : 1.0e7;
+    const float3 off = float3((at * float2(2.0, -2.0) + float2(-1.0, 1.0) - Shift) / Lens * z, z) - Glass.xyz;
+    // As wide as the glass, a little way along the tube: the tube around it is a part of the gun like any other.
+    const float along = dot(off, float3(Barrel, Barrel2));
+    return abs(along) < 3.0 && dot(off, off) - along * along < Glass.w * Glass.w;
 }
 // The nearest of the texels around.
 float nearest_at(int2 at, out int2 which)
@@ -461,6 +502,7 @@ void DepthComputeShader(uint3 id : SV_DispatchThreadID)
     const float nearest = nearest_at(int2(id.xy), which);
     OurDepth[int2(id.xy) + To] = nearest;
     float3 drift = 0.0;
+    const float glass = on_glass((float2(which) + 0.5 - Shake) / float2(Size), nearest) ? 1.0 : 0.0;
     [branch] if (any(MoveScale != 0.0))
     {
         const float2 at = (float2(which) + 0.5 - Shake) / float2(Size);
@@ -468,7 +510,7 @@ void DepthComputeShader(uint3 id : SV_DispatchThreadID)
         drift = own_of_either(at, nearest, GameDepth.Load(int3(int2(id.xy) + From, 0)), GameMove.Load(int3(p + MoveFrom, 0)));
         drift.xy *= float2(-2.0, 2.0) / float2(Size) / Lens;
     }
-    OurMove[int2(id.xy) + To] = float4(drift, 0.0);
+    OurMove[int2(id.xy) + To] = float4(drift, glass);
 }
 [RootSignature(CopyRS)]
 [numthreads(8, 8, 1)]
@@ -482,8 +524,12 @@ void MoveComputeShader(uint3 id : SV_DispatchThreadID)
     float d;
     [branch] if (FINE) { texel = clamp(int2(floor(at * float2(Size) + Shake)), 0, Size - 1); d = nearest_at(texel, which); }
     else { at -= Shake / float2(Size); d = GameDepth.Load(int3(texel + From, 0)); }
-    const float3 off = own_of_either(at, d, GameDepth.Load(int3(texel + From, 0)), move);
     const float2 units = float2(MoveSize) / float2(Size) / MoveScale;
+    // The world in a scope moves without the game telling anyone, and its older pictures smeared over the new one. As if it had
+    // come from outside the view, the upscaler has no older one to mix in.
+    if (on_glass(at, d)) { DlssMove[p] = 4.0 * float2(Size) * units; return; }
+    if (More <= 0.0) { DlssMove[p] = move; return; }
+    const float3 off = own_of_either(at, d, GameDepth.Load(int3(texel + From, 0)), move);
     float2 right = move + off.xy * More * units;
     [branch] if (off.z > 0.5)
     {

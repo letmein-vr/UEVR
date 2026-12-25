@@ -65,7 +65,15 @@ inline std::array<float, 4> way_seen(const std::array<double, 3>& from, const st
     return {float(along(1) * by.lens[0][0] + z * by.lens[2][0]), float(along(2) * by.lens[1][1] + z * by.lens[2][1]), float(z), 1.0f};
 }
 // The game's movement for DLSS, and what is needed to tell a thing's own from the camera's.
-struct Movement { ID3D12Resource* texture{}; uint32_t x{}, y{}; ViewSize size{}; std::array<float, 2> scale{}; WarpView now{}, then{}; uint32_t frames{2}; std::array<double, 3> last_body{}; };
+struct Movement { ID3D12Resource* texture{}; uint32_t x{}, y{}; ViewSize size{}; std::array<float, 2> scale{}; WarpView now{}, then{}; uint32_t frames{2}; std::array<double, 3> last_body{}; std::array<float, 7> glass{}; };
+// A scope's lens as a view sees it: right, up, ahead, how wide it is, and where it points.
+inline std::array<float, 7> glass_seen(const std::array<double, 7>& glass, const WarpView& by) {
+    if (glass[3] <= 0) { return {}; }
+    const auto axes = axes_of(by.pose.rotation);
+    const auto along = [&](int axis) { double sum{}; for (int i = 0; i < 3; ++i) { sum += (glass[i] - by.pose.location[i]) * axes[axis][i]; } return float(sum); };
+    const auto points = [&](int axis) { double sum{}; for (int i = 0; i < 3; ++i) { sum += glass[4 + i] * axes[axis][i]; } return float(sum); };
+    return {along(1), along(2), along(0), float(glass[3]), points(1), points(2), points(0)};
+}
 
 // What an upscaler is given for one view.
 struct UpscalerInput {
@@ -142,7 +150,7 @@ public:
             const auto view = view_of(*frame->eye, in.inner);
             const auto size = in.size;
             if (!frame->drawn_before[view] || frame->frame - *frame->drawn_before[view] > 3) { return; }
-            move = {in.movement, in.move_x, in.move_y, size, in.move_scale, frame->views[view], frame->before[view], frame->frame - *frame->drawn_before[view], frame->last_body};
+            move = {in.movement, in.move_x, in.move_y, size, in.move_scale, frame->views[view], frame->before[view], frame->frame - *frame->drawn_before[view], frame->last_body, glass_seen(frame->glass, frame->views[view])};
             // Finer than the depth: one for every pixel DLSS makes.
             auto out = in.out;
             const auto desc = in.movement->GetDesc();
@@ -189,7 +197,7 @@ public:
         m_device->CreateUnorderedAccessView(m_fresh.Get(), nullptr, &uav, cpu); cpu.ptr += step;
         m_device->CreateUnorderedAccessView(m_fresh_move.Get(), nullptr, nullptr, cpu); cpu.ptr += step;
         m_device->CreateUnorderedAccessView(moving ? m_right_move[inner].Get() : nullptr, nullptr, &move_uav, cpu);
-        std::array<int32_t, 40> constants{int32_t(x), int32_t(y), 0, int32_t(to_y), int32_t(size.w), int32_t(size.h), std::bit_cast<int32_t>(shake[0]), std::bit_cast<int32_t>(shake[1]), inner ? 2 : 0, int32_t(m_height)};
+        std::array<int32_t, 49> constants{int32_t(x), int32_t(y), 0, int32_t(to_y), int32_t(size.w), int32_t(size.h), std::bit_cast<int32_t>(shake[0]), std::bit_cast<int32_t>(shake[1]), inner ? 2 : 0, int32_t(m_height)};
         if (moving) {
             const auto then = then_from_now(move.now, move.then);
             const std::array<float, 6> rest{move.scale[0], move.scale[1], float(move.now.lens[0][0]), float(move.now.lens[1][1]), float(move.now.lens[3][2]), float(move.frames) - 1};
@@ -199,6 +207,8 @@ public:
             std::memcpy(&constants[20], then.data(), sizeof(then));
             const auto step = way_seen(move.last_body, move.now.body, move.then), since = way_seen(move.then.body, move.now.body, move.then);
             if (step[3] > 0 && since[3] > 0) { std::memcpy(&constants[32], step.data(), sizeof(step)); std::memcpy(&constants[36], since.data(), sizeof(since)); }
+            const std::array<float, 9> glass{move.glass[0], move.glass[1], move.glass[2], move.glass[3], float(move.now.lens[2][0]), float(move.now.lens[2][1]), move.glass[4], move.glass[5], move.glass[6]};
+            std::memcpy(&constants[40], glass.data(), sizeof(glass));
             change_state(list, m_right_move[inner].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         ID3D12DescriptorHeap* const heaps[]{m_heap.Get()};
@@ -208,7 +218,8 @@ public:
         list->SetComputeRoot32BitConstants(0, UINT(constants.size()), constants.data(), 0);
         list->SetComputeRootDescriptorTable(1, gpu);
         list->Dispatch((size.w + 7) / 8, (size.h + 7) / 8, 1);
-        if (moving && move.frames > 1) { list->SetPipelineState(m_move_pso.Get()); list->Dispatch((move.size.w + 7) / 8, (move.size.h + 7) / 8, 1); }
+        const bool rewritten = moving && (move.frames > 1 || move.glass[3] > 0);
+        if (rewritten) { list->SetPipelineState(m_move_pso.Get()); list->Dispatch((move.size.w + 7) / 8, (move.size.h + 7) / 8, 1); }
         D3D12_RESOURCE_BARRIER done{D3D12_RESOURCE_BARRIER_TYPE_UAV};
         done.UAV.pResource = m_fresh.Get();
         list->ResourceBarrier(1, &done);
@@ -217,7 +228,7 @@ public:
         if (moving) { change_state(list, m_right_move[inner].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); corrected.fetch_add(1); }
         m_size[inner].store(size);
         m_taken[inner].fetch_add(1);
-        return moving && move.frames > 1;
+        return rewritten;
     }
     bool wants_inner() const { return m_inner.load(); }
     ID3D12Resource* fresh() const { return m_fresh.Get(); }

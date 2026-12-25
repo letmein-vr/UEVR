@@ -49711,3 +49711,9 @@ bool VRRenderTargetManager_Special::AllocateRenderTargetTexture(uint32_t Index, 
 {
     return this->allocate_render_target_texture((uintptr_t)_ReturnAddress(), &OutTargetableTexture, &OutShaderResourceTexture);
 }
+
+void uevr::quad_views::set_glass(const char* text) {
+    std::array<double, 7> glass{};
+    if (std::sscanf(text, "%lf %lf %lf %lf %lf %lf %lf", &glass[0], &glass[1], &glass[2], &glass[3], &glass[4], &glass[5], &glass[6]) != 7 || !(glass[3] > 0 && glass[3] < 20)) { glass = {}; }
+    quad_view_hooks::g_frame.set_glass(glass);
+}

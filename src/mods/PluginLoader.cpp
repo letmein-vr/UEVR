@@ -44,6 +44,7 @@
 #include "pluginloader/ModCapabilities.hpp"
 #include "pluginloader/UScriptStructFunctions.hpp"
 #include "vr/SatisfactoryRuntime.hpp"
+#include "vr/QuadViews.hpp"
 
 #include "LuaLoader.hpp"
 #include "UObjectHook.hpp"
@@ -1472,6 +1473,8 @@ void set_mod_value(const char* key, const char* value) {
     if (key == nullptr || value == nullptr || mod_capabilities::is_read_only(key)) {
         return;
     }
+
+    if (std::string_view{key} == "QuadViews_Glass") { uevr::quad_views::set_glass(value); return; }
 
     auto& mods = g_framework->get_mods()->get_mods();
 
