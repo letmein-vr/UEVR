@@ -2,7 +2,9 @@
 // FrameArrival.hpp's counting, fed from the real frames. A thread of its own waits for the graphics card, never one of the game's.
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 
@@ -42,6 +44,14 @@ public:
         m_wake.notify_one();
     }
 
+    // Every single frame into a file as well, to lay beside SteamVR's own record. Only for measuring, up to about an hour. Times in ns.
+    void record(const std::filesystem::path& file) {
+        std::scoped_lock _{m_mutex};
+        if (m_file != nullptr || _wfopen_s(&m_file, file.c_str(), L"w") != 0) { m_file = nullptr; return; }
+        std::fputs("display,period,started,handed,finished\n", m_file);
+        SPDLOG_INFO("[FrameArrival] Every frame is written to a file");
+    }
+
     // Writes down what was counted since the last line, for measuring in short turns.
     void report_now() {
         std::string text{};
@@ -70,6 +80,10 @@ private:
                 std::scoped_lock _{m_mutex};
                 m_open.pop_front();
                 m_counts.arrived(next.display, next.period, next.handed, finished);
+                if (m_file != nullptr && m_rows < 400000) {
+                    std::fprintf(m_file, "%lld,%lld,%lld,%lld,%lld\n", next.display, next.period, m_counts.started(next.display).value_or(0), next.handed, finished.value_or(0));
+                    if (++m_rows % 90 == 0) { std::fflush(m_file); }
+                }
                 if (std::chrono::steady_clock::now() - m_told > std::chrono::seconds{10}) { m_told = std::chrono::steady_clock::now(); text = m_counts.text(); }
             }
             if (!text.empty()) { SPDLOG_INFO("[FrameArrival] {}", text); }
@@ -84,6 +98,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> m_device{};
     Microsoft::WRL::ComPtr<ID3D12Fence> m_fence{};
     uint64_t m_value{};
+    std::FILE* m_file{};
+    uint32_t m_rows{};
     bool m_running{};
 };
 } // namespace uevr::quad_views

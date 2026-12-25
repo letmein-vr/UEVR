@@ -177,6 +177,7 @@
 #include "UploadMemory.hpp"
 #include "QuestChecks.hpp"
 #include "VisibleCheck.hpp"
+#include "FrameArrivalWatch.hpp"
 #include "CommandListHooks.hpp"
 #include "Stalker2Pipelines.hpp"
 #include "CpuTimes.hpp"
@@ -7873,6 +7874,10 @@ void install_game_changes() {
     uevr::quad_views::UploadMemory::install(code);
     uevr::quad_views::QuestChecks::install(code);
     uevr::quad_views::VisibleCheck::install(code);
+    std::error_code none{};
+    if (std::filesystem::exists(Framework::get_persistent_dir("record_frames.txt"), none)) { // Only there for measuring.
+        uevr::quad_views::FrameArrivalWatch::get().record(Framework::get_persistent_dir("frame_arrival.csv"));
+    }
 
     const auto gates = s2::find_lumen_gates(code);
     if (gates.size() == s2::LUMEN_GATES) {

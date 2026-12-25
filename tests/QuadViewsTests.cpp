@@ -419,6 +419,7 @@ int main(int argc, char** argv) {
                 counts.waited(display, display - 15 * MS);
                 counts.arrived(display, PERIOD, display - 5 * MS, i <= 4 ? display + MS : display - 4 * MS); // Four came after their time.
             }
+            EXPECT(counts.started(100 * PERIOD + 1000 * MS) == 100 * PERIOD + 985 * MS && !counts.started(PERIOD + 1000 * MS) && !counts.started(7)); // The last sixteen.
             counts.arrived(0, PERIOD, 1, 1); // No time known: not counted.
             EXPECT(counts.frames() == 100);
             const auto text = counts.text();

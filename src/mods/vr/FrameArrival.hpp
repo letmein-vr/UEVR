@@ -22,10 +22,14 @@ public:
     void arrived(int64_t display, int64_t period, int64_t handed, std::optional<int64_t> finished) {
         if (display <= 0 || period <= 0) { return; }
         m_period = double(period) / 1e6;
-        const auto start = std::find_if(m_waits.begin(), m_waits.end(), [&](const Wait& w) { return w.display == display; });
-        if (start != m_waits.end()) { m_start.push_back(double(display - start->returned) / 1e6); }
+        if (const auto start = started(display)) { m_start.push_back(double(display - *start) / 1e6); }
         m_handed.push_back(double(display - handed) / 1e6);
         if (finished) { m_finished.push_back(double(display - *finished) / 1e6); }
+    }
+    // When the frame meant for this moment was allowed to start.
+    std::optional<int64_t> started(int64_t display) const {
+        const auto start = std::find_if(m_waits.begin(), m_waits.end(), [&](const Wait& w) { return w.display == display; });
+        return start != m_waits.end() ? std::optional{start->returned} : std::nullopt;
     }
     size_t frames() const { return m_handed.size(); }
 
