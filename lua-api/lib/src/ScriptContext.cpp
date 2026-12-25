@@ -1,4 +1,5 @@
 // This can be considered a binding of the C API.
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -21,6 +22,7 @@
 
 #include "ScriptUtility.hpp"
 #include "ScriptContext.hpp"
+#include "ScriptLines.hpp"
 #include "FrameProfiler.hpp"
 
 namespace {
@@ -29,7 +31,7 @@ namespace {
 // owns the Lua time instead of one aggregate PluginLoader row.
 size_t lua_callback_perf_slot(lua_State* L, const sol::reference& fn, const char* event) {
     static std::mutex mtx{};
-    static std::unordered_map<std::string, std::unordered_map<const void*, size_t>> slots{};
+    static std::unordered_map<const char*, std::unordered_map<const void*, size_t>> slots{}; // By the literal itself: this runs for every callback, every frame.
 
     const auto key = fn.pointer();
 
@@ -86,6 +88,9 @@ auto lua_input_source(const UEVR_VRData& vr, UEVR_InputSourceHandle (*get_source
     });
 }
 }
+
+// How many callbacks scripts have ever asked for on the render thread.
+std::atomic<uint32_t> g_slate_callbacks{};
 
 class ScriptContexts {
 public:
@@ -219,10 +224,12 @@ void ScriptContext::setup_callback_bindings() {
         "on_pre_slate_draw_window_render_thread", [this](sol::function fn) {
             std::scoped_lock _{ m_mtx };
             m_on_pre_slate_draw_window_render_thread_callbacks.push_back(fn);
+            g_slate_callbacks.fetch_add(1, std::memory_order_release);
         },
         "on_post_slate_draw_window_render_thread", [this](sol::function fn) {
             std::scoped_lock _{ m_mtx };
             m_on_post_slate_draw_window_render_thread_callbacks.push_back(fn);
+            g_slate_callbacks.fetch_add(1, std::memory_order_release);
         },
         "on_early_calculate_stereo_view_offset", [this](sol::function fn) {
             std::scoped_lock _{ m_mtx };
@@ -778,13 +785,13 @@ int ScriptContext::setup_bindings() {
         "read_byte", &lua::utility::read_t<uint8_t>,
         "read_float", &lua::utility::read_t<float>,
         "read_double", &lua::utility::read_t<double>,
-        sol::meta_function::index, [](sol::this_state s, uevr::API::UObject* self, const std::wstring& index_obj) -> sol::object {
+        sol::meta_function::index, [](sol::this_state s, uevr::API::UObject* self, std::string_view index_obj) -> sol::object {
             UEVR_PERF_SCOPE("lua property reads (UObject fields/methods)");
-            return lua::utility::prop_to_object(s, self, index_obj);
+            return lua::utility::read_named(s, self, index_obj);
         },
-        sol::meta_function::new_index, [](sol::this_state s, uevr::API::UObject* self, const std::wstring& index_obj, sol::object value) {
+        sol::meta_function::new_index, [](sol::this_state s, uevr::API::UObject* self, std::string_view index_obj, sol::object value) {
             UEVR_PERF_SCOPE("lua property writes (UObject fields)");
-            lua::utility::set_property(s, self, index_obj, value);
+            lua::utility::write_named(s, self, index_obj, value);
         }
     );
 
@@ -1403,6 +1410,9 @@ void ScriptContext::on_xinput_set_state(uint32_t* retval, uint32_t user_index, v
 void ScriptContext::on_pre_engine_tick(UEVR_UGameEngineHandle engine, float delta_seconds) {
     g_contexts.for_each([=](auto ctx) {
         std::scoped_lock _{ ctx->m_mtx };
+        if (!ctx->m_on_pre_engine_tick_callbacks.empty()) {
+            if (const auto lines = ScriptLines::frame(ctx->m_lua.lua_state()); !lines.empty()) { log("[ScriptLines] " + lines); }
+        }
         
         auto engine_obj = sol::make_object(ctx->m_lua.lua_state(), (uevr::API::UObject*)engine);
 
@@ -1435,6 +1445,7 @@ void ScriptContext::on_post_engine_tick(UEVR_UGameEngineHandle engine, float del
 }
 
 void ScriptContext::on_pre_slate_draw_window_render_thread(UEVR_FSlateRHIRendererHandle renderer, UEVR_FViewportInfoHandle viewport_info) {
+    if (g_slate_callbacks.load(std::memory_order_acquire) == 0) { return; } // The render thread would wait for the scripts of the main thread for nothing.
     g_contexts.for_each([=](auto ctx) {
         std::scoped_lock _{ ctx->m_mtx };
 
@@ -1449,6 +1460,7 @@ void ScriptContext::on_pre_slate_draw_window_render_thread(UEVR_FSlateRHIRendere
 }
 
 void ScriptContext::on_post_slate_draw_window_render_thread(UEVR_FSlateRHIRendererHandle renderer, UEVR_FViewportInfoHandle viewport_info) {
+    if (g_slate_callbacks.load(std::memory_order_acquire) == 0) { return; } // The render thread would wait for the scripts of the main thread for nothing.
     g_contexts.for_each([=](auto ctx) {
         std::scoped_lock _{ ctx->m_mtx };
 

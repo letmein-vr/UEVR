@@ -13,6 +13,8 @@
 #include "mods/vr/UploadMemoryCode.hpp"
 #include "mods/vr/FrameArrival.hpp"
 #include "mods/vr/QuestChecksPace.hpp"
+#include "mods/vr/RainPicturePlace.hpp"
+#include "mods/vr/SpareMemoryRule.hpp"
 #include "mods/vr/SameCamera.hpp"
 #include "mods/vr/InnerSkip.hpp"
 #include "mods/vr/SpeedTest.hpp"
@@ -24,6 +26,9 @@
 #include "mods/vr/CpuTimes.hpp"
 #include "mods/vr/UploadMemoryCopy.hpp"
 #include "utility/ImageCodeRanges.hpp"
+#include "utility/PageAccess.hpp"
+#include "utility/MissingGamepad.hpp"
+#include "../lua-api/lib/include/NameLookup.hpp"
 #include <thread>
 #undef near
 #undef far
@@ -213,6 +218,101 @@ int main(int argc, char** argv) {
         }
     }
     { // The program's own code is known after one question; data, the edge of the code and other modules never are.
+        // Spare memory is kept only while there is plenty of both kinds, and its code is never guessed at.
+        {
+            using Rule = uevr::quad_views::SpareMemoryRule;
+            EXPECT(Rule::plenty(12ull << 30, 20ull << 30) && Rule::plenty(Rule::FREE, Rule::PROMISED));
+            EXPECT(!Rule::plenty(Rule::FREE - 1, 64ull << 30) && !Rule::plenty(64ull << 30, Rule::PROMISED - 1) && !Rule::plenty(0, 0));
+            const std::array<uint8_t, 17> start{0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xCB, 0x48, 0x83, 0x3D};
+            const std::array<uint8_t, 24> end{0x48, 0x8B, 0x01, 0x48, 0x8B, 0x40, 0x70, 0x89, 0xDA, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0x41, 0x5F, 0x48, 0xFF, 0xE0};
+            std::vector<uint8_t> code(1000, 0x41);
+            EXPECT(!Rule::find(code) && !Rule::find({}) && !Rule::find(std::span{code}.first(183)));
+            const auto put = [&](size_t at) { std::ranges::copy(start, code.begin() + at); std::ranges::copy(end, code.begin() + at + 0x9F); };
+            put(1000 - 183); EXPECT(Rule::find(code) == 1000 - 183);
+            put(5); EXPECT(!Rule::find(code)); // Two.
+            code[1000 - 1] = 0; EXPECT(Rule::find(code) == 5);
+        }
+        // The rain picture's place: snapped to its points, ahead of the camera, the same until the next point is reached.
+        {
+            using Place = uevr::quad_views::RainPicturePlace;
+            const double level[]{0, 0, 0}, east[]{0, 90, 0}, down[]{-90, 0, 0};
+            const double at[]{1010.0, -1990.0, 0}; // Not on a line of the grid.
+            const auto north = Place::of(at, level, 25, 256);
+            EXPECT(north.x == std::floor(40.4 + 0.85 * 128) * 25 && north.y == -2000.0);
+            const auto turned = Place::of(at, east, 25, 256);
+            EXPECT(turned.x == 1000.0 && turned.y == std::floor(-79.6 + 0.85 * 128) * 25);
+            EXPECT(Place::of(at, down, 25, 256).x == 1000.0);
+            int changes{};
+            auto last = north;
+            for (int i = 1; i <= 1000; ++i) { const double moved[]{1010.0 + i * 0.5, -1990.0, 0}; const auto now = Place::of(moved, level, 25, 256); if (!(now == last)) { ++changes; EXPECT(now.x == last.x + 25); } last = now; }
+            EXPECT(changes == 20);
+            for (const int cm : {1, 7, 25, 50, 100, 333}) { for (const int points : {128, 256, 1024, 2048}) { EXPECT(Place::point_cm(float(1.0 / double(float(points) * float(cm) * 0.5f)), points) == cm); } }
+            EXPECT(Place::point_cm(0, 256) == 0 && Place::point_cm(-1, 256) == 0 && Place::point_cm(1, 0) == 0 && Place::point_cm(0.013f, 256) == 0);
+        }
+        // A gamepad that is not there is asked for once a second, one that is there every time.
+        {
+            utility::MissingGamepad pads{};
+            const utility::MissingGamepad::Clock::time_point start{std::chrono::hours(1)};
+            int asked{};
+            bool there{};
+            const auto ask = [&](uint32_t, XINPUT_STATE* out) -> uint32_t { ++asked; *out = {}; if (!there) { return ERROR_DEVICE_NOT_CONNECTED; } out->dwPacketNumber = 7; return ERROR_SUCCESS; };
+            const auto get = [&](int ms, uint32_t user = 0) { XINPUT_STATE state{}; state.dwPacketNumber = 99; const auto result = pads.get_state(user, &state, start + std::chrono::milliseconds(ms), ask); return std::pair{result, state.dwPacketNumber}; };
+            const auto gone = std::pair<uint32_t, DWORD>{ERROR_DEVICE_NOT_CONNECTED, 0}, here = std::pair<uint32_t, DWORD>{ERROR_SUCCESS, 7};
+            for (int ms = 0; ms < 1000; ms += 10) { EXPECT(get(ms) == gone); }
+            EXPECT(asked == 1);
+            EXPECT(get(500, 1) == gone && asked == 2); // Each gamepad on its own.
+            there = true;
+            EXPECT(get(999) == gone && get(1000) == here && get(1001) == here && asked == 4);
+            there = false;
+            EXPECT(get(1002) == gone && get(1003) == gone && asked == 5); // Unplugged: noticed at once.
+            EXPECT(get(1004, 77) == gone && get(1005, 77) == gone && asked == 7);
+        }
+        // Names as Lua holds them: each answer is the one of its own class and name, however many share a slot.
+        {
+            using Lookup = lua::utility::NameLookup<uint64_t, 64>;
+            Lookup lookup{};
+            int looked{};
+            const auto real = [&](uintptr_t owner, std::wstring_view name) { ++looked; return owner * 31 + std::hash<std::wstring_view>{}(name); };
+            std::mt19937 random{5};
+            for (int i = 0; i < 20000; ++i) {
+                const auto owner = 0x10000 + 16 * uintptr_t(random() % 9);
+                std::string name(1 + random() % Lookup::LONGEST, 'a');
+                for (auto& c : name) { c = char('a' + random() % 2); }
+                if (random() % 2) { name.resize((std::min)(name.size(), size_t(1 + random() % 4))); }
+                EXPECT(Lookup::fits(reinterpret_cast<void*>(owner), name));
+                const auto got = lookup.get(reinterpret_cast<void*>(owner), name, [&](std::wstring_view wide) { return real(owner, wide); });
+                EXPECT(got == owner * 31 + std::hash<std::wstring_view>{}(std::wstring(name.begin(), name.end())));
+            }
+            looked = 0;
+            for (int i = 0; i < 50; ++i) { lookup.get(&lookup, "RelativeLocation", [&](std::wstring_view wide) { return real(1, wide); }); }
+            EXPECT(looked == 1);
+            try { lookup.get(&looked, "RelativeLocation", [](std::wstring_view) -> uint64_t { throw 1; }); EXPECT(false); } catch (int) {}
+            EXPECT(lookup.get(&looked, "RelativeLocation", [&](std::wstring_view wide) { return real(2, wide); }) == 62 + std::hash<std::wstring_view>{}(L"RelativeLocation"));
+            EXPECT(!Lookup::fits(nullptr, "a") && !Lookup::fits(&lookup, "") && !Lookup::fits(&lookup, std::string(48, 'a')) && Lookup::fits(&lookup, std::string(47, 'a')) && !Lookup::fits(&lookup, "\xC3\xA9") && !Lookup::fits(&lookup, std::string_view("a\0b", 3)));
+        }
+        // The quick way to ask for a page's protection never says yes where the slow one says no.
+        {
+            using Access = utility::PageAccess;
+            auto* const pages = static_cast<uint8_t*>(VirtualAlloc(nullptr, 6 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            const auto at = reinterpret_cast<uintptr_t>(pages);
+            EXPECT(!Access::protection(at, 8)); // Never touched: not in memory yet, so the slow way is asked.
+            for (int i = 0; i < 6; ++i) { pages[i * 4096] = 1; }
+            EXPECT(Access::readable(at, 8) && Access::writable(at, 8) && !Access::executable(at, 8) && Access::writable(at + 4090, 12));
+            DWORD old{};
+            VirtualProtect(pages + 4096, 4096, PAGE_READONLY, &old);
+            EXPECT(Access::readable(at + 4096, 4096) && !Access::writable(at + 4096, 1) && !Access::readable(at + 4090, 12)); // Two kinds: not known.
+            VirtualProtect(pages + 2 * 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &old);
+            EXPECT(!Access::readable(at + 2 * 4096, 1) && !Access::writable(at + 2 * 4096, 1));
+            MEMORY_BASIC_INFORMATION region{};
+            VirtualQuery(pages + 2 * 4096, &region, sizeof(region));
+            EXPECT((region.Protect & PAGE_GUARD) != 0); // And asking did not use the guard up.
+            VirtualProtect(pages + 3 * 4096, 4096, PAGE_NOACCESS, &old);
+            VirtualProtect(pages + 4 * 4096, 4096, PAGE_EXECUTE_READ, &old);
+            EXPECT(!Access::readable(at + 3 * 4096, 1) && Access::executable(at + 4 * 4096, 1) && Access::readable(at + 4 * 4096, 1) && !Access::writable(at + 4 * 4096, 1));
+            VirtualFree(pages, 0, MEM_RELEASE);
+            EXPECT(!Access::readable(at, 1) && !Access::readable(0, 8) && !Access::readable(8, 8) && !Access::readable(~uintptr_t{0} - 3, 8) && !Access::readable(at, 0));
+            EXPECT(Access::executable(reinterpret_cast<uintptr_t>(&GetCurrentProcessId), 1) && Access::readable(reinterpret_cast<uintptr_t>("text"), 4));
+        }
         utility::ImageCodeRanges code{GetModuleHandleW(nullptr)};
         const auto own = reinterpret_cast<uintptr_t>(&test_paired_passes), other = reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "Sleep"));
         static int data{};
@@ -839,6 +939,10 @@ int main(int argc, char** argv) {
             EXPECT(camera && address(camera->visible) == 0x1421DF921ull && address(camera->on_screen) == 0x1422AA3DFull);
             const auto quests = uevr::quad_views::QuestChecksPace::find(code);
             EXPECT(quests && address(*quests) == 0x142637ECCull);
+            const auto spare = uevr::quad_views::SpareMemoryRule::find(code);
+            EXPECT(spare && address(*spare) == 0x140D04E08ull);
+            const auto rain = uevr::quad_views::RainPicturePlace::find(code);
+            EXPECT(rain && address(*rain) == 0x14233B5F0ull);
             const auto sun_mask = stalker2::find_sun_mask(code);
             EXPECT(sun_mask && address(*sun_mask) == 0x140284cdfull);
             const auto depth = stalker2::find_depth_pass(code), main = stalker2::find_main_pass(code), create = stalker2::find_create_view_buffers(code);
@@ -1344,6 +1448,14 @@ int main(int argc, char** argv) {
         EXPECT(!pacer.due(4000) && !pacer.due(6023) && pacer.due(6024) && pacer.due(10)); pacer.finished(4000);
         int frames = 1; while (!pacer.due(4000) && frames < 1000) { ++frames; }
         EXPECT(frames == int(ScriptGcPacer::LONGEST_REST));
+        // Thinly spread while there is time, all of the budget when the memory runs away or nothing is known yet.
+        pacer.finished(4000); // Next at 6024.
+        EXPECT(ScriptGcPacer{}.share(5000) == 1 && pacer.share(100) == ScriptGcPacer::CALM && pacer.share(6600) == ScriptGcPacer::CALM);
+        EXPECT(pacer.share(9036) == 1 && pacer.share(20000) == 1 && pacer.share(8000) > pacer.share(7000) && pacer.share(7000) > ScriptGcPacer::CALM && pacer.share(8000) < 1);
+        // Even with a clean-up that needs 40 ms of work and scripts that leave 40 KB a frame, the memory peaks no more than a
+        // sixth higher than with all of the budget in every frame.
+        const auto peak = [&](bool spread) { size_t used = 6024; for (double left = 40; left > 0; used += 40) { left -= 0.25 * (spread ? pacer.share(used) : 1.0); } return double(used); };
+        EXPECT(peak(true) > peak(false) && peak(true) < peak(false) * 7 / 6);
     }
 
     // The faster DLSS model goes to the views it is meant for and to no other, and leaves no trace in the parameters.

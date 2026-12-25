@@ -168,6 +168,7 @@
 #include "Pre57SlateCode.hpp"
 #include "Subnautica2BetaSlate.hpp"
 #include "utility/ReadOnlyPointerAccessor.hpp"
+#include "utility/PageAccess.hpp"
 #include "utility/ImageCodeRanges.hpp"
 #include "utility/DiagnosticChange.hpp"
 #include "QuadViews.hpp"
@@ -176,6 +177,9 @@
 #include "Stalker2QuadCode.hpp"
 #include "UploadMemory.hpp"
 #include "QuestChecks.hpp"
+#include "RainPicture.hpp"
+#include "CallOriginal.hpp"
+#include "SpareMemory.hpp"
 #include "VisibleCheck.hpp"
 #include "FrameArrivalWatch.hpp"
 #include "CommandListHooks.hpp"
@@ -6219,7 +6223,7 @@ std::atomic<bool> g_material_lists_ready{};
 void* begin_material_query(void* lists, void* allocator, void* scene, void* frustums, void* raster, void* shading, void* prerequisite) {
     // No answer means "everything is in sight", which is what the game does by itself.
     if (!g_material_lists_ready.load(std::memory_order_acquire)) { return nullptr; }
-    return g_material_query_hook.call<void*>(lists, allocator, scene, frustums, raster, shading, prerequisite);
+    return uevr::quad_views::call_original<void*>(g_material_query_hook, lists, allocator, scene, frustums, raster, shading, prerequisite);
 }
 
 void install_seen_materials(std::span<uint8_t> code) {
@@ -6285,7 +6289,7 @@ uint32_t make_dlss(ID3D12GraphicsCommandList* list, int feature, uevr::quad_view
         if (const auto outer = g_dlss_outer.load(); w != 0 && from != 0 && outer != g_dlss_inner.load() && outer == uevr::quad_views::ViewSize{w, h}) { g_outer_made.store(float(from) / float(w)); }
         SPDLOG_INFO("[QuadViews] DLSS for {}x{} from a width of {}, level {}: {}", w, h, from, quality, hint.used() ? "the faster model" : feature == uevr::quad_views::RAY_RECONSTRUCTION ? "ray reconstruction" : "the game's choice");
     }
-    const auto result = g_make_dlss_hook.call<uint32_t>(list, feature, parameters, made);
+    const auto result = uevr::quad_views::call_original<uint32_t>(g_make_dlss_hook, list, feature, parameters, made);
     if (games_level) { parameters->Set("PerfQualityValue", *games_level); }
     if (games_flags) { parameters->Set("DLSS.Feature.Create.Flags", *games_flags); }
     if (result != uevr::quad_views::FastDlssHint::OK) { SPDLOG_WARN("[QuadViews] DLSS could not be made: {:x}", result); }
@@ -6314,7 +6318,7 @@ uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::q
     }
     tap.correct.store(uevr::quad_views::g_test_right_movement.load());
     auto* const games = tap.take(list, parameters, drawn);
-    const auto result = g_run_dlss_hook.call<uint32_t>(list, instance, parameters, progress);
+    const auto result = uevr::quad_views::call_original<uint32_t>(g_run_dlss_hook, list, instance, parameters, progress);
     if (games != nullptr) { parameters->Set("MotionVectors", games); }
     if (result != uevr::quad_views::FastDlssHint::OK) {
         // An instance made for another size refuses, and the picture then stands still. New ones come within some frames; if not, the game's own level it is.
@@ -6330,7 +6334,7 @@ std::atomic<int> g_fsr_frames{}; // Counts down once a frame: above nought the g
 
 uint32_t run_fsr(void** context, const uevr::quad_views::FfxHeader* asked) {
     using namespace uevr::quad_views;
-    if (asked == nullptr || asked->type != FfxUpscale::TYPE) { return g_run_fsr_hook.call<uint32_t>(context, asked); }
+    if (asked == nullptr || asked->type != FfxUpscale::TYPE) { return uevr::quad_views::call_original<uint32_t>(g_run_fsr_hook, context, asked); }
     static FsrViews views{}; // One thread at a time records what goes to the queue in order.
     static std::mutex mutex{};
     auto call = *reinterpret_cast<const FfxUpscale*>(asked);
@@ -6338,7 +6342,7 @@ uint32_t run_fsr(void** context, const uevr::quad_views::FfxHeader* asked) {
     std::optional<DrawnFrame> drawn{};
     { std::scoped_lock lock{g_drawn_mutex}; if (const auto& d = g_drawn[frame % g_drawn.size()]; d && d->frame == frame) { drawn = d; } }
     const auto view = [&] { std::scoped_lock lock{mutex}; views.three_views(drawn && drawn->both_centres); return views.next(frame, made_size(call), g_dlss_outer.load(), g_dlss_inner.load()); }();
-    if (!view) { return g_run_fsr_hook.call<uint32_t>(context, asked); }
+    if (!view) { return uevr::quad_views::call_original<uint32_t>(g_run_fsr_hook, context, asked); }
     g_fsr_frames.store(30);
     const float share = float(call.from.w) / float(made_size(call).w);
     if (view->inner && share > 0) { g_games_share.store(share); }
@@ -6371,7 +6375,7 @@ uint32_t run_fsr(void** context, const uevr::quad_views::FfxHeader* asked) {
             SPDLOG_INFO_EVERY_N_SEC(30, "[QuadViews] Movement put right for FSR, {} pictures so far", tap.corrected.load());
         }
     }
-    const auto result = g_run_fsr_hook.call<uint32_t>(context, &call.header);
+    const auto result = uevr::quad_views::call_original<uint32_t>(g_run_fsr_hook, context, &call.header);
     if (result != 0) { SPDLOG_INFO_EVERY_N_SEC(5, "[QuadViews] FSR refused a view: {}", result); }
     return result;
 }
@@ -6851,7 +6855,7 @@ void render_hair_deep_shadows(void* graph_builder, void* scene, uint8_t* view, v
         }
     }
 
-    g_deep_shadows_hook.call<void>(graph_builder, scene, view, instance_culling_manager);
+    uevr::quad_views::call_original<void>(g_deep_shadows_hook, graph_builder, scene, view, instance_culling_manager);
 }
 
 bool is_native_stereo_pair(uint8_t* left, uint8_t* right) {
@@ -6882,7 +6886,7 @@ void create_bookmark_parameters(uint8_t* scene, uint8_t* view, void* out, bool c
     }
 
     if (right == nullptr) {
-        g_visible_hook.call<void>(scene, view, out, compute_visible_instances);
+        uevr::quad_views::call_original<void>(g_visible_hook, scene, view, out, compute_visible_instances);
         return;
     }
 
@@ -6893,7 +6897,7 @@ void create_bookmark_parameters(uint8_t* scene, uint8_t* view, void* out, bool c
         SPDLOG_INFO_ONCE("[Stalker2][NativeStereo][Hair] Added hair only the right eye sees (strands {}, cards {})", strands.added(), cards.added());
     }
 
-    g_visible_hook.call<void>(scene, view, out, compute_visible_instances);
+    uevr::quad_views::call_original<void>(g_visible_hook, scene, view, out, compute_visible_instances);
 }
 
 void render_hair_prepass(void* graph_builder, void* scene, ViewInfoArray* views, void* instance_culling_manager,
@@ -6916,7 +6920,7 @@ void render_hair_prepass(void* graph_builder, void* scene, ViewInfoArray* views,
         }
         for (size_t eye = 0; eye < 2; ++eye) {
             ViewInfoArray pair{views->data + eye * 2 * view_info_size, 2, 2};
-            g_prepass_hook.call<void>(graph_builder, scene, &pair, instance_culling_manager, instances_visibility_type);
+            uevr::quad_views::call_original<void>(g_prepass_hook, graph_builder, scene, &pair, instance_culling_manager, instances_visibility_type);
         }
         return;
     }
@@ -6926,8 +6930,8 @@ void render_hair_prepass(void* graph_builder, void* scene, ViewInfoArray* views,
         g_shared_right_view.store(0, std::memory_order_release);
         uevr::quad_views::stalker2::remove_unprepared_hair(views->data, views->num, static_cast<const uevr::quad_views::stalker2::HairVisibility*>(instances_visibility_type));
         ViewInfoArray pair{views->data, 2, 2}, alone{views->data + 2 * view_info_size, 1, 1};
-        g_prepass_hook.call<void>(graph_builder, scene, &pair, instance_culling_manager, instances_visibility_type);
-        g_prepass_hook.call<void>(graph_builder, scene, &alone, instance_culling_manager, instances_visibility_type);
+        uevr::quad_views::call_original<void>(g_prepass_hook, graph_builder, scene, &pair, instance_culling_manager, instances_visibility_type);
+        uevr::quad_views::call_original<void>(g_prepass_hook, graph_builder, scene, &alone, instance_culling_manager, instances_visibility_type);
         return;
     }
 
@@ -6961,7 +6965,7 @@ void render_hair_prepass(void* graph_builder, void* scene, ViewInfoArray* views,
         g_shared_right_view.store(0, std::memory_order_release);
     }
 
-    g_prepass_hook.call<void>(graph_builder, scene, views, instance_culling_manager, instances_visibility_type);
+    uevr::quad_views::call_original<void>(g_prepass_hook, graph_builder, scene, views, instance_culling_manager, instances_visibility_type);
     g_eye_elements = {};
 
     if (right_eye_pass != nullptr) {
@@ -6980,7 +6984,7 @@ IntRect* compute_visible_macro_groups_rect(IntRect* out, uint8_t* view, const In
     // Except when there is none at all in the outer view: then there is none in the middle of it either.
     if (auto* const outer = static_cast<uint8_t*>(uevr::quad_views::stalker2::outer_view_of(view))) {
         const auto* const outer_rect = reinterpret_cast<const IntRect*>(outer + view_rect_min_offset);
-        g_rect_hook.call<IntRect*>(out, outer, outer_rect, macro_group_datas);
+        uevr::quad_views::call_original<IntRect*>(g_rect_hook, out, outer, outer_rect, macro_group_datas);
         if (out->min_x < out->max_x && out->min_y < out->max_y) {
             *out = *view_rect;
         }
@@ -6992,7 +6996,7 @@ IntRect* compute_visible_macro_groups_rect(IntRect* out, uint8_t* view, const In
     if (shared_right_view == 0 || reinterpret_cast<uintptr_t>(view) != shared_right_view ||
         *stereo_pass(view) != (int32_t)EStereoscopicPass::eSSP_PRIMARY)
     {
-        return g_rect_hook.call<IntRect*>(out, view, view_rect, macro_group_datas);
+        return uevr::quad_views::call_original<IntRect*>(g_rect_hook, out, view, view_rect, macro_group_datas);
     }
 
     *out = *view_rect;
@@ -7170,10 +7174,10 @@ void* fit_sun_shadow(void* light, void* out, void* view, const std::array<double
         s2::SunView both{};
         if (list != nullptr && list[0] == view && s2::first_view_of(list[count / 2]) == view && *origin == s2::field<std::array<double, 3>>(view, s2::VIEW_ORIGIN) && both.make(view, list[count / 2])) {
             g_sun_fitted.fetch_add(1, std::memory_order_relaxed);
-            return g_sun_fit_hook.call<void*>(light, out, both.view.data(), &both.origin, from + both.back, to + both.back, cascade);
+            return uevr::quad_views::call_original<void*>(g_sun_fit_hook, light, out, both.view.data(), &both.origin, from + both.back, to + both.back, cascade);
         }
     }
-    return g_sun_fit_hook.call<void*>(light, out, view, origin, from, to, cascade);
+    return uevr::quad_views::call_original<void*>(g_sun_fit_hook, light, out, view, origin, from, to, cascade);
 }
 
 // The engine has just compared the view's role with "primary"; the jump that follows leaves the view out if it is above.
@@ -7195,7 +7199,7 @@ const void* primary_view_of(const void* view) {
     if (g_sun_shared.load(std::memory_order_acquire) && std::ranges::find(g_primary_returns, from) != g_primary_returns.end()) {
         if (const auto* const first = uevr::quad_views::stalker2::first_view_of(view)) { return first; }
     }
-    return g_primary_view_hook.call<const void*>(view);
+    return uevr::quad_views::call_original<const void*>(g_primary_view_hook, view);
 }
 
 void on_shadow_pages_view(safetyhook::Context& context) {
@@ -7223,17 +7227,17 @@ void install_shared_sun(std::span<uint8_t> code) {
 // The result is a TSharedPtr returned through `out`, which the engine leaves uninitialised.
 void** find_shadow_clipmap_for_view(void* light, void** out, void* view) {
     if (auto* const outer = sun_view_of(view)) {
-        auto* const result = g_clipmap_hook.call<void**>(light, out, outer);
+        auto* const result = uevr::quad_views::call_original<void**>(g_clipmap_hook, light, out, outer);
         if (out[0] != nullptr) {
             return result;
         }
     }
-    return g_clipmap_hook.call<void**>(light, out, view);
+    return uevr::quad_views::call_original<void**>(g_clipmap_hook, light, out, view);
 }
 
 safetyhook::InlineHook g_sun_mask_hook{};
 void project_sun_mask(void* graph, void* textures, void* view, uint32_t view_index, void* maps, void* rect, uint32_t input, void** clipmap, bool modulate, void* tiles, void* mask, bool in_advance) {
-    const auto project = [&] { g_sun_mask_hook.call<void>(graph, textures, view, view_index, maps, rect, input, clipmap, modulate, tiles, mask, in_advance); };
+    const auto project = [&] { uevr::quad_views::call_original<void>(g_sun_mask_hook, graph, textures, view, view_index, maps, rect, input, clipmap, modulate, tiles, mask, in_advance); };
     if (clipmap != nullptr && uevr::quad_views::g_test_hair_once.load(std::memory_order_relaxed) &&
         stalker2_hair_stereo::g_sun_mask_rounds.is_repeat(view, *clipmap, input, in_advance)) {
         SPDLOG_INFO_ONCE("[QuadViews] Left out the sun's shadow that the hair's round of lights draws again");
@@ -7250,7 +7254,7 @@ void project_sun_mask(void* graph, void* textures, void* view, uint32_t view_ind
 safetyhook::InlineHook g_light_function_hook{};
 bool render_light_function(void* renderer, void* graph, void* textures, void* light, void* mask, void* material, bool cleared, bool forward, bool preview, bool hair) {
     bool drawn{};
-    const auto draw = [&] { drawn = g_light_function_hook.call<bool>(renderer, graph, textures, light, mask, material, cleared, forward, preview, hair); };
+    const auto draw = [&] { drawn = uevr::quad_views::call_original<bool>(g_light_function_hook, renderer, graph, textures, light, mask, material, cleared, forward, preview, hair); };
     if (!hair || renderer == nullptr || light == nullptr) {
         draw();
     } else if (uevr::quad_views::stalker2::without_hairless_views(renderer, light, draw) > 0) {
@@ -7332,7 +7336,7 @@ void launch_visibility(void* tasks, void* prerequisites) {
         s2::field<void*>(left, s2::VIEW_FAMILY) != s2::field<void*>(right, s2::VIEW_FAMILY) || s2::field<int32_t>(left, s2::VIEW_STEREO_PASS) != 1 ||
         s2::field<int32_t>(right, s2::VIEW_STEREO_PASS) != 1 || s2::field<int32_t>(left, s2::VIEW_PRIMARY_INDEX) != 0 || s2::field<uint8_t>(left, s2::VIEW_MERGED) != 0) {
         if (view_count >= 2) { g_sun_shared.store(false, std::memory_order_release); }
-        g_launch_visibility_hook.call<void>(tasks, prerequisites);
+        uevr::quad_views::call_original<void>(g_launch_visibility_hook, tasks, prerequisites);
         return;
     }
     s2::SunView sun{};
@@ -7354,7 +7358,7 @@ void launch_visibility(void* tasks, void* prerequisites) {
     s2::set_field<int32_t>(right, s2::VIEW_STEREO_PASS, 2);
     // The inner views are secondary ones already. The engine lets go of the left list once for each secondary view that is merged.
     if (quad) { for (const int i : {1, 3}) { s2::set_field<uint8_t>(views[i], s2::VIEW_MERGED, 1); } }
-    g_launch_visibility_hook.call<void>(tasks, prerequisites);
+    uevr::quad_views::call_original<void>(g_launch_visibility_hook, tasks, prerequisites);
     if (quad) { for (const int i : {1, 3}) { s2::set_field<uint8_t>(views[i], s2::VIEW_MERGED, 0); } }
     s2::set_field<int32_t>(right, s2::VIEW_STEREO_PASS, 1);
     s2::set_field<uint8_t>(right, s2::VIEW_MERGED, 0);
@@ -7364,7 +7368,7 @@ void launch_visibility(void* tasks, void* prerequisites) {
 
 int32_t register_culling_view(void* manager, void* view) {
     namespace s2 = uevr::quad_views::stalker2;
-    const auto index = g_register_view_hook.call<int32_t>(manager, view);
+    const auto index = uevr::quad_views::call_original<int32_t>(g_register_view_hook, manager, view);
     if (auto* const frame = eye_frame_of(view)) { frame->culling_index = index; }
     for (auto& frame : g_eye_frames) {
         const auto* const left = frame.left.load(std::memory_order_acquire);
@@ -7387,24 +7391,24 @@ void setup_lists(void* renderer, void* view, uint32_t stencil_access, void* comm
         }
     }
     if (!covered) {
-        g_setup_lists_hook.call<void>(renderer, view, stencil_access, commands, manager);
+        uevr::quad_views::call_original<void>(g_setup_lists_hook, renderer, view, stencil_access, commands, manager);
         return;
     }
     const auto counts = s2::empty_shared_lists(view, commands);
-    g_setup_lists_hook.call<void>(renderer, view, stencil_access, commands, manager);
+    uevr::quad_views::call_original<void>(g_setup_lists_hook, renderer, view, stencil_access, commands, manager);
     s2::restore_dynamic_counts(view, counts);
     g_lists_skipped.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Any task thread. Marks the draws of the shared depth and main lists that no inner view can see.
 safetyhook::InlineHook g_latency_sleep_hook{}; // Only skipped during the speed test (SpeedTest.hpp).
-bool latency_sleep(void* handler, float most) { return uevr::quad_views::SpeedTest::get().now().skip_sleep || g_latency_sleep_hook.call<bool>(handler, most); }
+bool latency_sleep(void* handler, float most) { return uevr::quad_views::SpeedTest::get().now().skip_sleep || uevr::quad_views::call_original<bool>(g_latency_sleep_hook, handler, most); }
 safetyhook::InlineHook g_setup_draws_hook{};
 uintptr_t g_setup_draws_caller{};
 std::atomic<uint32_t> g_skip_objects{}, g_skip_outside{}, g_skip_draws{}, g_skip_marked{}, g_skip_refused{}, g_skip_odd{};
 uintptr_t setup_draws(uint8_t* culling, uevr::quad_views::stalker2::List* commands, bool merge, const void* scene, void* a, void* b, void* c) {
     namespace s2 = uevr::quad_views::stalker2;
-    const auto run = [&] { return g_setup_draws_hook.call<uintptr_t>(culling, commands, merge, scene, a, b, c); };
+    const auto run = [&] { return uevr::quad_views::call_original<uintptr_t>(g_setup_draws_hook, culling, commands, merge, scene, a, b, c); };
     if (uintptr_t(_ReturnAddress()) != g_setup_draws_caller || g_eyes_shared.load(std::memory_order_acquire) < 20 || !uevr::quad_views::g_test_inner_skip.load(std::memory_order_relaxed)) { return run(); }
     auto* const pass = culling - s2::PASS_CULLING;
     const auto kind = s2::field<uint8_t>(pass, s2::PASS_KIND);
@@ -7567,7 +7571,7 @@ void* render_depth_pass(void* closure, uint8_t mesh_pass) {
     static s2::PairedPass paired{};
     void* returned{};
     run_paired_pass(paired, closure != nullptr ? s2::field<const void*>(closure, 8) : nullptr, mesh_pass == 0 ? s2::Pass::DEPTH : s2::Pass::SECOND_DEPTH,
-        [&] { returned = g_depth_pass_hook.call<void*>(closure, mesh_pass); });
+        [&] { returned = uevr::quad_views::call_original<void*>(g_depth_pass_hook, closure, mesh_pass); });
     return returned;
 }
 
@@ -7645,7 +7649,7 @@ void* render_main_pass(void* renderer, void* graph, void* views, void* textures,
     static uevr::quad_views::stalker2::PairedPass paired{};
     void* returned{};
     run_paired_pass(paired, views, uevr::quad_views::stalker2::Pass::MAIN, [&] {
-        returned = g_main_pass_hook.call<void*>(renderer, graph, views, textures, targets, depth_access, forward, decals, nanite, commands, raster_results);
+        returned = uevr::quad_views::call_original<void*>(g_main_pass_hook, renderer, graph, views, textures, targets, depth_access, forward, decals, nanite, commands, raster_results);
     });
     // The final picture is made after this, on this thread.
     uevr::quad_views::stalker2::remove_lens_effects(static_cast<const uevr::quad_views::stalker2::ViewArray*>(views));
@@ -7680,7 +7684,7 @@ void update_distance_field(void* graph, void* queue, void* view, void* scene, fl
         uevr::quad_views::stalker2::release_distance_field(own);
         SPDLOG_INFO("[QuadViews] A view now shares the first view's distance field");
     }
-    g_distance_field_hook.call<void>(graph, queue, view, scene, distance, lumen, info);
+    uevr::quad_views::call_original<void>(g_distance_field_hook, graph, queue, view, scene, distance, lumen, info);
 }
 
 void install_shared_distance_field() {
@@ -7703,7 +7707,7 @@ uint64_t sort_shadow_casters(void* graph, const void* view, const void* light, i
         SPDLOG_INFO_ONCE("[QuadViews] An inner view now uses its outer view's distant shadow casters");
         return 0; // The engine's function returns nothing.
     }
-    const auto result = g_sort_casters_hook.call<uint64_t>(graph, view, light, kind, to_shadow, planes, plane_data, plane_origin, sphere, radius, direct, heightfields, objects, list, tiles, extra);
+    const auto result = uevr::quad_views::call_original<uint64_t>(g_sort_casters_hook, graph, view, light, kind, to_shadow, planes, plane_data, plane_origin, sphere, radius, direct, heightfields, objects, list, tiles, extra);
     g_shadow_casters.keep(sort, g_sun_shared.load(std::memory_order_acquire));
     return result;
 }
@@ -7716,23 +7720,23 @@ const void* light_volume_owner(const void* view) {
 
 void lit_box(const void* view, void* boxes, int32_t count) {
     const auto* const owner = light_volume_owner(view);
-    g_lit_box_hook.call<void>(owner != nullptr ? owner : view, boxes, count);
+    uevr::quad_views::call_original<void>(g_lit_box_hook, owner != nullptr ? owner : view, boxes, count);
 }
 
 void blur_light(void* graph, uevr::quad_views::stalker2::ViewArray* views, void* volumes) {
     namespace s2 = uevr::quad_views::stalker2;
     if (views == nullptr || !uevr::quad_views::g_test_share_fog_light.load(std::memory_order_relaxed) || !s2::two_light_volumes(views->data, views->num, volumes)) {
-        g_blur_light_hook.call<void>(graph, views, volumes);
+        uevr::quad_views::call_original<void>(g_blur_light_hook, graph, views, volumes);
         return;
     }
     s2::ViewArray first{views->data, 1};
-    g_blur_light_hook.call<void>(graph, &first, volumes);
+    uevr::quad_views::call_original<void>(g_blur_light_hook, graph, &first, volumes);
     s2::share_light_volumes(volumes);
     SPDLOG_INFO_ONCE("[QuadViews] All views now use the first view's light volume");
 }
 
 void add_particle_lights(void* graph, const void* view, uint32_t index, uint32_t count, void* volumes, void* lights) {
-    if (light_volume_owner(view) == nullptr) { g_particle_lights_hook.call<void>(graph, view, index, count, volumes, lights); }
+    if (light_volume_owner(view) == nullptr) { uevr::quad_views::call_original<void>(g_particle_lights_hook, graph, view, index, count, volumes, lights); }
 }
 
 void install_shared_fog_light(std::span<uint8_t> code) {
@@ -7755,7 +7759,7 @@ void update_light_caches(void* graph, void* frame, void* inputs, void* outputs, 
         if (!std::exchange(said, true)) { SPDLOG_INFO("[QuadViews] An inner view now uses its outer view's light caches"); }
         return;
     }
-    g_light_cache_hook.call<void>(graph, frame, inputs, outputs, scene, family, all_changed, flags);
+    uevr::quad_views::call_original<void>(g_light_cache_hook, graph, frame, inputs, outputs, scene, family, all_changed, flags);
     caches.keep(graph, inputs, outputs);
 }
 
@@ -7776,7 +7780,7 @@ void* render_final_gather(void* renderer, void* result, void* graph, void* textu
         static int32_t said{};
         if (*g_probe_spacing != said) { said = *g_probe_spacing; SPDLOG_INFO("[QuadViews] Light probes outside the sharp area are {} pixels apart, the game's own are {}", said, spacing); }
     }
-    auto* const made = g_final_gather_hook.call<void*>(renderer, result, graph, textures, frame, channels, view, before, direct, objects, cache, bent_normal, flags);
+    auto* const made = uevr::quad_views::call_original<void*>(g_final_gather_hook, renderer, result, graph, textures, frame, channels, view, before, direct, objects, cache, bent_normal, flags);
     if (closer) { *g_probe_spacing = spacing; }
     if (cheaper) { *g_object_tracing = wanted; }
     return made;
@@ -7803,7 +7807,7 @@ void** (*g_keep_graph_texture)(void* graph, void* texture){};
 bool merging_nanite() { return g_nanite_merge_thread.load(std::memory_order_relaxed) == GetCurrentThreadId() && g_nanite_merge.active(); }
 
 bool nanite_one_pass(const void* view) {
-    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != g_nanite_one_pass_return) { return g_nanite_one_pass_hook.call<bool>(view); }
+    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != g_nanite_one_pass_return) { return uevr::quad_views::call_original<bool>(g_nanite_one_pass_hook, view); }
     if (uevr::quad_views::g_test_merge_culling.load(std::memory_order_relaxed) && (uevr::quad_views::stalker2::has_quad_views(view) || covers_both_eyes(view)) && g_nanite_merge.begin(view)) {
         g_nanite_merge_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
         static bool said{};
@@ -7811,24 +7815,24 @@ bool nanite_one_pass(const void* view) {
         return true;
     }
     g_nanite_merge.keep(nullptr);
-    return g_nanite_one_pass_hook.call<bool>(view);
+    return uevr::quad_views::call_original<bool>(g_nanite_one_pass_hook, view);
 }
 
 int32_t* nanite_picture_size(const void* view, int32_t* size) {
     const bool ours = reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_nanite_size_return && merging_nanite();
-    auto* const result = g_nanite_size_hook.call<int32_t*>(view, size);
+    auto* const result = uevr::quad_views::call_original<int32_t*>(g_nanite_size_hook, view, size);
     if (ours) { size[0] = g_nanite_merge.picture_width(size[0]); }
     return result;
 }
 
 void** nanite_create(void** renderer, void* graph, void* scene, void* view, void* uniforms, void* shared, void* raster, void* settings, const int32_t* rect, void** pyramid, void* shadows) {
     if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_nanite_create_return && merging_nanite()) { pyramid = g_nanite_merge.pyramid(pyramid); }
-    return g_nanite_create_hook.call<void**>(renderer, graph, scene, view, uniforms, shared, raster, settings, rect, pyramid, shadows);
+    return uevr::quad_views::call_original<void**>(g_nanite_create_hook, renderer, graph, scene, view, uniforms, shared, raster, settings, rect, pyramid, shadows);
 }
 
 uint64_t build_depth_pyramid(void* graph, void* depth, void* drawn, const int32_t* rect, int32_t feature_level, uint16_t platform, const wchar_t* near_name, void** out_near,
     const wchar_t* far_name, void** out_far, uint8_t format, void* async, void* froxels) {
-    const auto result = g_depth_pyramid_hook.call<uint64_t>(graph, depth, drawn, rect, feature_level, platform, near_name, out_near, far_name, out_far, format, async, froxels);
+    const auto result = uevr::quad_views::call_original<uint64_t>(g_depth_pyramid_hook, graph, depth, drawn, rect, feature_level, platform, near_name, out_near, far_name, out_far, format, async, froxels);
     if (merging_nanite() && out_far != nullptr && *out_far != nullptr && far_name != nullptr && std::wcscmp(far_name, L"Nanite.PreviousOccluderHZB") == 0) {
         if (auto** const texture = g_keep_graph_texture(graph, *out_far)) { g_nanite_merge.keep(*texture); }
     }
@@ -7837,10 +7841,10 @@ uint64_t build_depth_pyramid(void* graph, void* depth, void* drawn, const int32_
 
 void nanite_emit(void* graph, void* scene, const void* view, bool one_pass, void* results, void* depth, void* velocity) {
     if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != g_nanite_emit_return || !one_pass || !merging_nanite()) {
-        g_nanite_emit_hook.call<void>(graph, scene, view, one_pass, results, depth, velocity);
+        uevr::quad_views::call_original<void>(g_nanite_emit_hook, graph, scene, view, one_pass, results, depth, velocity);
         return;
     }
-    g_nanite_merge.finish(results, [&](const void* v, void* r) { g_nanite_emit_hook.call<void>(graph, scene, v, false, r, depth, velocity); });
+    g_nanite_merge.finish(results, [&](const void* v, void* r) { uevr::quad_views::call_original<void>(g_nanite_emit_hook, graph, scene, v, false, r, depth, velocity); });
 }
 
 void install_nanite_merge(std::span<uint8_t> code) {
@@ -7873,6 +7877,8 @@ void install_game_changes() {
 
     uevr::quad_views::UploadMemory::install(code);
     uevr::quad_views::QuestChecks::install(code);
+    uevr::quad_views::RainPicture::install(code);
+    uevr::quad_views::SpareMemory::install(code);
     uevr::quad_views::VisibleCheck::install(code);
     std::error_code none{};
     if (std::filesystem::exists(Framework::get_persistent_dir("record_frames.txt"), none)) { // Only there for measuring.
@@ -12249,6 +12255,8 @@ bool is_writable_process_range(uintptr_t address, size_t size) {
         return false;
     }
 
+    if (utility::PageAccess::writable(address, size)) { return true; }
+
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery((void*)address, &mbi, sizeof(mbi)) == 0) {
         return false;
@@ -12274,6 +12282,8 @@ bool is_readable_process_range(uintptr_t address, size_t size) {
     if (address == 0 || size == 0 || address + size < address) {
         return false;
     }
+
+    if (utility::PageAccess::readable(address, size)) { return true; }
 
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery((void*)address, &mbi, sizeof(mbi)) == 0) {
@@ -12306,6 +12316,8 @@ bool is_executable_process_range(uintptr_t address, size_t size) {
     if (utility::ImageCodeRanges::program().contains(address, size)) {
         return true;
     }
+
+    if (utility::PageAccess::executable(address, size)) { return true; }
 
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery((void*)address, &mbi, sizeof(mbi)) == 0) {

@@ -147,7 +147,9 @@ void ScriptState::gc_data_changed(GarbageCollectionData data) {
         lua_gc(m_lua, LUA_GCGEN, data.gc_minor_multiplier, data.gc_major_multiplier);
         break;
     case ScriptState::GarbageCollectionMode::INCREMENTAL:
-        lua_gc(m_lua, LUA_GCINC, 0, 0, 11); // Pause and speed as they are; steps of 2 KB, so that the time budget is kept.
+        // The time budget is looked at between steps only, so they have to be small. A step is its size (2^10 bytes) / 16 times
+        // the speed: 600 objects looked through with these. With the usual speed of 100 it is 13000, up to a millisecond at once.
+        lua_gc(m_lua, LUA_GCINC, 0, 8, 10);
         break;
     default:
         lua_gc(m_lua, LUA_GCGEN, data.gc_minor_multiplier, data.gc_major_multiplier);
@@ -187,7 +189,8 @@ void ScriptState::on_frame() {
 
                 if (m_gc_data.gc_mode == ScriptState::GarbageCollectionMode::GENERATIONAL) {
                     lua_gc(m_lua, LUA_GCSTEP, 1);
-                } else if (m_gc_pacer.due((size_t)lua_gc(m_lua, LUA_GCCOUNT))) {
+                } else if (const auto used = (size_t)lua_gc(m_lua, LUA_GCCOUNT); m_gc_pacer.due(used)) {
+                    const auto budget = m_gc_data.gc_budget * m_gc_pacer.share(used);
                     while (true) {
                         // 0: one small step. Any other number has Lua make up for everything since the last time at once, and with its
                         // own collector stopped that is the whole clean-up: 3 ms in one frame, every 150 frames.
@@ -195,7 +198,7 @@ void ScriptState::on_frame() {
                             m_gc_pacer.finished((size_t)lua_gc(m_lua, LUA_GCCOUNT));
                             break;
                         }
-                        if (std::chrono::high_resolution_clock::now() - now >= m_gc_data.gc_budget) {
+                        if (std::chrono::high_resolution_clock::now() - now >= budget) {
                             break;
                         }
                     }

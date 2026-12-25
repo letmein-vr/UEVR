@@ -10,6 +10,11 @@ namespace lua::utility {
     sol::object prop_to_object(sol::this_state s, void* self, uevr::API::FProperty* desc, bool is_self_temporary = false);
     sol::object prop_to_object(sol::this_state s, void* self, uevr::API::UStruct* desc, const std::wstring& name);
     sol::object prop_to_object(sol::this_state s, uevr::API::UObject* self, const std::wstring& name);
+    // The same by the name as Lua holds it, for the reads and writes scripts make all the time.
+    sol::object read_named(sol::this_state s, uevr::API::UObject* self, std::string_view name);
+    sol::object read_named(sol::this_state s, void* self, uevr::API::UStruct* desc, std::string_view name);
+    void write_named(sol::this_state s, void* self, uevr::API::UStruct* desc, std::string_view name, sol::object value);
+    void write_named(sol::this_state s, uevr::API::UObject* self, std::string_view name, sol::object value);
 
     void set_property(sol::this_state s, void* self, uevr::API::UStruct* c, uevr::API::FProperty* desc, sol::object value, std::vector<std::unique_ptr<wchar_t[]>>* dynamic_strings = nullptr);
     void set_property(sol::this_state s, void* self, uevr::API::UStruct* c, const std::wstring& name, sol::object value, std::vector<std::unique_ptr<wchar_t[]>>* dynamic_strings = nullptr);

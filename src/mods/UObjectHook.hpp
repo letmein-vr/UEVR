@@ -444,6 +444,7 @@ private:
     std::unordered_map<sdk::UObjectBase*, DestroyedObjectTombstone> m_destroyed_object_tombstones{};
     std::unordered_map<sdk::UObjectBase*, std::chrono::steady_clock::time_point> m_ui_nested_resolve_refusals{};
     int32_t m_uobject_array_last_object_count{0};
+    uint32_t m_uobject_array_root_looks{};
     bool m_uobject_array_full_sweep_active{false};
     bool m_stalker2_class_browser_enabled{false};
     size_t m_stalker2_persistent_state_cursor{};

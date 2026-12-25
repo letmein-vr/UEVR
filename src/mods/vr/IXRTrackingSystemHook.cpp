@@ -1,3 +1,4 @@
+#include "utility/PageAccess.hpp"
 #include "utility/NascarHookCompatibility.hpp"
 #include <algorithm>
 #include <array>
@@ -892,6 +893,8 @@ bool is_writable_process_range(uintptr_t address, size_t size) {
         return false;
     }
 
+    if (utility::PageAccess::writable(address, size)) { return true; }
+
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery((void*)address, &mbi, sizeof(mbi)) == 0) {
         return false;
@@ -918,6 +921,8 @@ static bool is_readable_process_range(uintptr_t address, size_t size) {
         return false;
     }
 
+    if (utility::PageAccess::readable(address, size)) { return true; }
+
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
         return false;
@@ -929,6 +934,8 @@ static bool is_readable_process_range(uintptr_t address, size_t size) {
 }
 
 static bool is_executable_process_address(uintptr_t address) {
+    if (utility::PageAccess::executable(address, 1)) { return true; }
+
     if (!is_readable_process_range(address, 1)) {
         return false;
     }

@@ -1,5 +1,6 @@
 #include <format>
 #include <string>
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -10,6 +11,7 @@
 #include <datatypes/Vector.hpp>
 #include <datatypes/StructObject.hpp>
 #include <ScriptUtility.hpp>
+#include <NameLookup.hpp>
 #include <FrameProfiler.hpp>
 
 namespace lua::utility {
@@ -48,6 +50,23 @@ static const std::wstring& fname_str(const uevr::API::FName* name) {
 }
 
 sol::object call_function(sol::this_state s, uevr::API::UObject* self, uevr::API::UFunction* fn, sol::variadic_args args);
+
+// The kind of a property, by its class. There are some thirty such classes and they stay for good.
+struct FieldKind {
+    size_t hash{};
+    bool is_property{};
+};
+
+static FieldKind field_kind(uevr::API::FFieldClass* c) {
+    struct Slot { uevr::API::FFieldClass* c{}; FieldKind kind{}; };
+    static thread_local std::array<Slot, 128> slots{};
+    auto& slot = slots[(reinterpret_cast<uintptr_t>(c) >> 4) % slots.size()];
+    if (slot.c != c) {
+        const auto& name = fname_str(c->get_fname());
+        slot = {c, {::utility::hash(name), name.contains(L"Property")}};
+    }
+    return slot.kind;
+}
 
 uevr::API::UClass* as_uclass_object(uevr::API::UObject* object) {
     if (object == nullptr) {
@@ -105,7 +124,7 @@ sol::object prop_to_object(sol::this_state s, void* self, uevr::API::FProperty* 
         return sol::make_object(s, sol::lua_nil);
     }
 
-    const auto name_hash = ::utility::hash(fname_str(propc->get_fname()));
+    const auto name_hash = field_kind(propc).hash;
     const auto offset = desc->get_offset();
 
     switch (name_hash) {
@@ -331,6 +350,75 @@ sol::object prop_to_object(sol::this_state s, uevr::API::UObject* self, const st
     return prop_to_object(s, self, c, name);
 }
 
+namespace {
+struct Named {
+    uevr::API::FProperty* property{};
+    uevr::API::UFunction* function{}; // Only looked for when there is no such property.
+    bool self_is_class{};             // The object is itself a class: its own functions come first.
+};
+
+const Named& named(uevr::API::UObject* self, uevr::API::UClass* c, std::string_view name) {
+    static thread_local NameLookup<Named> lookup{};
+    return lookup.get(c, name, [&](const wchar_t* wide) {
+        Named found{};
+        found.self_is_class = as_uclass_object(self) != nullptr;
+        found.property = c->find_property(wide);
+        if (found.property == nullptr) { found.function = c->find_function(wide); }
+        return found;
+    });
+}
+}
+
+sol::object read_named(sol::this_state s, uevr::API::UObject* self, std::string_view name) {
+    const auto c = self->get_class();
+    if (!NameLookup<Named>::fits(c, name)) { return prop_to_object(s, self, ::utility::widen(name)); }
+    const auto& found = named(self, c, name);
+    if (found.self_is_class) { return prop_to_object(s, self, ::utility::widen(name)); }
+    if (found.property != nullptr) { return prop_to_object(s, self, found.property); }
+    if (found.function != nullptr) { return sol::make_object(s, found.function); }
+    return sol::make_object(s, sol::lua_nil);
+}
+
+// The members of a struct. Not in the same table as the objects': there it is also kept whether the object is a class.
+static const Named& named_member(uevr::API::UStruct* desc, std::string_view name) {
+    static thread_local NameLookup<Named, 512> lookup{};
+    return lookup.get(desc, name, [&](const wchar_t* wide) {
+        Named found{};
+        found.property = desc->find_property(wide);
+        if (found.property == nullptr) { found.function = desc->find_function(wide); }
+        return found;
+    });
+}
+
+sol::object read_named(sol::this_state s, void* self, uevr::API::UStruct* desc, std::string_view name) {
+    if (!NameLookup<Named>::fits(desc, name)) { return prop_to_object(s, self, desc, ::utility::widen(name)); }
+    const auto& found = named_member(desc, name);
+    if (found.property != nullptr) { return prop_to_object(s, self, found.property); }
+    if (found.function != nullptr) { return sol::make_object(s, found.function); }
+    return sol::make_object(s, sol::lua_nil);
+}
+
+void write_named(sol::this_state s, void* self, uevr::API::UStruct* desc, std::string_view name, sol::object value) {
+    if (NameLookup<Named>::fits(desc, name)) {
+        if (const auto property = named_member(desc, name).property; property != nullptr) {
+            set_property(s, self, desc, property, value);
+            return;
+        }
+    }
+    set_property(s, self, desc, ::utility::widen(name), value);
+}
+
+void write_named(sol::this_state s, uevr::API::UObject* self, std::string_view name, sol::object value) {
+    const auto c = self->get_class();
+    if (NameLookup<Named>::fits(c, name)) {
+        if (const auto property = named(self, c, name).property; property != nullptr) {
+            set_property(s, self, c, property, value);
+            return;
+        }
+    }
+    set_property(s, self, ::utility::widen(name), value);
+}
+
 void set_property(sol::this_state s, void* self, uevr::API::UStruct* c, const std::wstring& name, sol::object value, std::vector<std::unique_ptr<wchar_t[]>>* dynamic_strings) {
     const auto desc = c->find_property(name.c_str());
 
@@ -348,7 +436,7 @@ void set_property(sol::this_state s, void* self, uevr::API::UStruct* owner_c, ue
         throw sol::error(std::format("[set_property] Property '{}' has no class", ::utility::narrow(fname_str(desc->get_fname()))));
     }
 
-    const auto name_hash = ::utility::hash(fname_str(propc->get_fname()));
+    const auto name_hash = field_kind(propc).hash;
     const auto offset = desc->get_offset();
 
     switch (name_hash) {
@@ -659,7 +747,7 @@ sol::object call_function(sol::this_state s, uevr::API::UObject* self, uevr::API
     //std::vector<uint8_t> dynamic_data{};
     std::vector<std::unique_ptr<wchar_t[]>> dynamic_strings{};
     std::vector<std::vector<uevr::API::UObject*>> dynamic_object_arrays{};
-    std::unordered_map<uevr::API::FProperty*, size_t> prop_to_arg_index{}; // For out parameters
+    std::vector<std::pair<uevr::API::FProperty*, size_t>> prop_to_arg_index{}; // For out parameters; empty costs nothing
 
     for (auto arg_desc = fn_args; arg_desc != nullptr; arg_desc = arg_desc->get_next()) {
         const auto arg_c = arg_desc->get_class();
@@ -668,22 +756,21 @@ sol::object call_function(sol::this_state s, uevr::API::UObject* self, uevr::API
             continue;
         }
 
-        const auto arg_c_name = fname_str(arg_c->get_fname());
+        const auto kind = field_kind(arg_c);
 
-        if (!arg_c_name.contains(L"Property")) {
+        if (!kind.is_property) {
             continue;
         }
 
         const auto prop_desc = (uevr::API::FProperty*)arg_desc;
-        const auto prop_name = fname_str(prop_desc->get_fname());
-        const auto is_return_value = prop_desc->is_return_param() || prop_name == L"ReturnValue";
+        const auto is_return_value = prop_desc->is_return_param() || fname_str(prop_desc->get_fname()) == L"ReturnValue";
 
         if (is_return_value) {
             return_prop = prop_desc;
 
-            if (arg_c_name == L"BoolProperty") {
+            if (kind.hash == L"BoolProperty"_fnv) {
                 ret_is_bool = true;
-            } else if (arg_c_name == L"ArrayProperty") {
+            } else if (kind.hash == L"ArrayProperty"_fnv) {
                 ret_is_array = true;
             }
 
@@ -695,10 +782,10 @@ sol::object call_function(sol::this_state s, uevr::API::UObject* self, uevr::API
         }
 
         if (prop_desc->is_out_param()) {
-            prop_to_arg_index[prop_desc] = args_index;
+            prop_to_arg_index.emplace_back(prop_desc, args_index);
         }
 
-        const auto arg_hash = ::utility::hash(arg_c_name);
+        const auto arg_hash = kind.hash;
         const auto offset = prop_desc->get_offset();
 
         if (arg_hash == L"StrProperty"_fnv) {

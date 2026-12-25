@@ -5,6 +5,7 @@
 
 #include <SafetyHook.hpp>
 
+#include "utility/MissingGamepad.hpp"
 #include "Framework.hpp"
 #include "Mods.hpp"
 #include "XInputHook.hpp"
@@ -201,7 +202,10 @@ uint32_t XInputHook::get_state_hook_1_4(uint32_t user_index, XINPUT_STATE* state
         return g_hook->m_xinput_1_4_get_state_hook.call<uint32_t>(user_index, state);
     }
 
-    auto ret = g_hook->m_xinput_1_4_get_state_hook.call<uint32_t>(user_index, state);
+    static utility::MissingGamepad missing{};
+    auto ret = missing.get_state(user_index, state, utility::MissingGamepad::Clock::now(), [](uint32_t user, XINPUT_STATE* out) {
+        return g_hook->m_xinput_1_4_get_state_hook.call<uint32_t>(user, out);
+    });
 
     const auto& mods = g_framework->get_mods()->get_mods();
 
@@ -233,7 +237,10 @@ uint32_t XInputHook::get_state_hook_1_3(uint32_t user_index, XINPUT_STATE* state
         return g_hook->m_xinput_1_3_get_state_hook.call<uint32_t>(user_index, state);
     }
 
-    auto ret = g_hook->m_xinput_1_3_get_state_hook.call<uint32_t>(user_index, state);
+    static utility::MissingGamepad missing{};
+    auto ret = missing.get_state(user_index, state, utility::MissingGamepad::Clock::now(), [](uint32_t user, XINPUT_STATE* out) {
+        return g_hook->m_xinput_1_3_get_state_hook.call<uint32_t>(user, out);
+    });
 
     const auto& mods = g_framework->get_mods()->get_mods();
 

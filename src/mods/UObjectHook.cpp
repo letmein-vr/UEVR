@@ -1,4 +1,5 @@
 #include <sdk/ReflectedNameCall.hpp>
+#include "utility/PageAccess.hpp"
 #include "utility/NascarHookCompatibility.hpp"
 #include <atomic>
 #include <algorithm>
@@ -665,6 +666,8 @@ bool is_readable_process_range(uintptr_t address, size_t size) {
     if (address == 0 || size == 0) {
         return false;
     }
+
+    if (utility::PageAccess::readable(address, size)) { return true; }
 
     MEMORY_BASIC_INFORMATION mbi{};
 
@@ -2800,11 +2803,15 @@ uint32_t UObjectHook::get_uobject_array_scan_budget(sdk::UGameEngine* engine) {
         m_uobject_array_scan_cursor = m_uobject_array_last_object_count;
     }
 
+    const bool array_grew = object_count > m_uobject_array_last_object_count;
     m_uobject_array_last_object_count = object_count;
 
     bool pawn_tracking_unhealthy = false;
 
-    if (engine != nullptr) {
+    // On demand, the player's few objects only need a look now and then: they change on loading and respawning.
+    const bool look_at_roots = !stalker2_on_demand_tracking || array_grew || ++m_uobject_array_root_looks % 8 == 0;
+
+    if (engine != nullptr && look_at_roots) {
         if (const auto world = engine->get_world(); world != nullptr) {
             if (const auto player_controller = resolve_player_controller_for_ui(engine, world); player_controller != nullptr) {
                 if (stalker2_on_demand_tracking && !exists((sdk::UObjectBase*)player_controller)) {

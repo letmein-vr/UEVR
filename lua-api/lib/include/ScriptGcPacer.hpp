@@ -14,6 +14,14 @@ public:
         m_working = true;
         return true;
     }
+    // How much of the time budget to use in this frame. A clean-up is in no hurry: spread thinly it is not felt in any single
+    // frame. Only when the memory keeps growing meanwhile does it speed up, to all of the budget at half as much again.
+    double share(size_t used_kb) const {
+        if (m_start_at == 0) { return 1.0; }
+        const double over = double(used_kb) / double(m_start_at) - 1.0;
+        return over <= CALM_UNTIL ? CALM : over >= HURRY_FROM ? 1.0 : CALM + (1.0 - CALM) * (over - CALM_UNTIL) / (HURRY_FROM - CALM_UNTIL);
+    }
+    static constexpr double CALM = 0.3, CALM_UNTIL = 0.1, HURRY_FROM = 0.5;
     void finished(size_t used_kb) {
         m_working = false;
         m_rested = 0;

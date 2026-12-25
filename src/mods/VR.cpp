@@ -73,7 +73,10 @@
 #include "vr/FrameArrivalWatch.hpp"
 #include "vr/UploadMemory.hpp"
 #include "vr/QuestChecks.hpp"
+#include "vr/RainPicture.hpp"
+#include "vr/SpareMemory.hpp"
 #include "vr/VisibleCheck.hpp"
+#include "../../lua-api/lib/include/ScriptLines.hpp"
 #include "vr/StallWatch.hpp"
 #include "vr/GameQueue.hpp"
 
@@ -8955,10 +8958,15 @@ void VR::on_frame() {
                         }
                     }
                     if (name == "keep_upload") { uevr::quad_views::UploadMemory::g_keep.store(value != 0); }
+                    if (name == "skip_rain") { uevr::quad_views::RainPicture::g_skip.store(value != 0); }
+                    if (name == "keep_memory") { uevr::quad_views::SpareMemory::g_keep.store(value != 0); }
+                    if (name == "memory_report") { uevr::quad_views::SpareMemory::report(); }
+                    if (name == "rain_report") { uevr::quad_views::RainPicture::g_report.store(true); }
                     if (name == "spread_quests") { uevr::quad_views::QuestChecks::g_spread.store(value != 0); }
                     if (name == "quest_report") { uevr::quad_views::QuestChecks::g_report.store(true); }
                     if (name == "same_camera") { uevr::quad_views::VisibleCheck::g_keep.store(value != 0); }
                     if (name == "camera_check") { uevr::quad_views::VisibleCheck::g_check.store(value != 0); }
+                    if (name == "lua_lines") { uevr::ScriptLines::g_on.store(value != 0); }
                     if (name == "camera_report") { uevr::quad_views::VisibleCheck::g_report.store(true); }
                     if (name == "spread_sky") { uevr::quad_views::g_test_spread_sky.store(value != 0); }
                     if (name == "frame_lock") { uevr::frame_lock::g_wanted = value != 0; }

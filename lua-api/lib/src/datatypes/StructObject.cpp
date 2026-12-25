@@ -84,9 +84,7 @@ namespace lua::datatypes {
                     return sol::make_object(s, sol::lua_nil);
                 }
 
-                const auto name = ::utility::widen(index_obj.as<std::string>());
-
-                return lua::utility::prop_to_object(s, self->object, self->desc, name);
+                return lua::utility::read_named(s, self->object, self->desc, index_obj.as<std::string_view>());
             },
             sol::meta_function::new_index, [](sol::this_state s, StructObject* self, sol::object index_obj, sol::object value) {
                 UEVR_PERF_SCOPE("lua property writes (struct fields)");
@@ -95,8 +93,7 @@ namespace lua::datatypes {
                     return;
                 }
 
-                const auto name = ::utility::widen(index_obj.as<std::string>());
-                lua::utility::set_property(s, self->object, self->desc, name, value);
+                lua::utility::write_named(s, self->object, self->desc, index_obj.as<std::string_view>(), value);
             },
             sol::meta_function::construct, sol::constructors<StructObject(uevr::API::UStruct*), StructObject(uevr::API::UObject*)>()
         );
