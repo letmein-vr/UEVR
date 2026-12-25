@@ -1874,12 +1874,12 @@ private:
     // Eye-tracked quad views (QuadViews.hpp). Refuses to start until everything it needs is ready.
     const ModToggle::Ptr m_steady_camera{ ModToggle::create(generate_name("SteadyCamera"), true) }; // SteadyCamera.hpp
     const ModToggle::Ptr m_shared_eyes{ ModToggle::create(generate_name("SharedEyes"), false) };
-    const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("QuadViews"), false) };
+    const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("QuadViews"), true) };
     const ModSlider::Ptr m_quad_view_size{ ModSlider::create(generate_name("QuadViewSize"), 35.0f, 50.0f, 42.0f) };
     const ModToggle::Ptr m_quad_frame_warp{ ModToggle::create(generate_name("QuadFrameWarp"), false) };
     const ModToggle::Ptr m_quad_warp_automatic{ ModToggle::create(generate_name("QuadWarpAutomatic"), true) }; // WarpChoice.hpp
     const ModToggle::Ptr m_quad_both_centres{ ModToggle::create(generate_name("QuadDrawBothSharp"), false) };
-    const ModCombo::Ptr m_quad_outer_level{ ModCombo::create(generate_name("QuadOuterDLSS"), {"Same as the Game", "Quality", "Balanced", "Performance", "Ultra Performance"}) };
+    const ModCombo::Ptr m_quad_outer_level{ ModCombo::create(generate_name("QuadOuterDLSS"), {"Same as the Game", "Quality", "Balanced", "Performance", "Ultra Performance"}, 2) };
     const ModToggle::Ptr m_quad_fast_dlss{ ModToggle::create(generate_name("QuadFastDLSS"), true) };
     const ModToggle::Ptr m_quad_edge_rr{ ModToggle::create(generate_name("QuadEdgeRayReconstruction"), false) };
     const ModToggle::Ptr m_quad_fast_dlss_all{ ModToggle::create(generate_name("QuadFastDLSSAll"), false) };

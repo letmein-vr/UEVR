@@ -31,6 +31,7 @@
 #include "../SteamFrameBindings.hpp"
 #include "../DispatchMovie.hpp"
 #include "../DispatchMovieOpenXR.hpp"
+#include "../EyeGaze.hpp"
 
 using namespace nlohmann;
 
@@ -1672,6 +1673,8 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
         return finish_pose_update((VRRuntime::Error)result);
     }
 
+    if (this->views.size() >= 2) { uevr::quad_views::EyeGaze::get().locate(this->view_space, display_time, this->views[0].pose.orientation, this->views[1].pose.orientation); }
+
     view_locate_info = {XR_TYPE_VIEW_LOCATE_INFO};
     view_locate_info.viewConfigurationType = this->view_config;
     view_locate_info.displayTime = display_time;
@@ -2318,6 +2321,7 @@ void OpenXR::destroy() {
     native_wait_only_handoff.reset();
     if (m_stalker2_pair_pending.load(std::memory_order_acquire)) { set_stalker2_pair_submit(std::nullopt); }
 
+    uevr::quad_views::EyeGaze::get().stop();
     if (this->session != nullptr) {
         if (this->session_ready) {
             xrEndSession(this->session);
@@ -3331,6 +3335,8 @@ std::optional<std::string> OpenXR::initialize_actions(const std::string& json_st
         }
     }
 
+    uevr::quad_views::EyeGaze::get().add_to_set(this->instance, this->system, this->action_set.handle, this->enabled_extensions.contains(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME));
+
     // Attach the action set to the session
     spdlog::info("[VR] Attaching action set to session");
 
@@ -3341,6 +3347,7 @@ std::optional<std::string> OpenXR::initialize_actions(const std::string& json_st
     if (auto result = xrAttachSessionActionSets(this->session, &action_sets_attach_info); result != XR_SUCCESS) {
         return "xrAttachSessionActionSets failed: " + this->get_result_string(result);
     }
+    uevr::quad_views::EyeGaze::get().after_attach(this->session);
 
     return std::nullopt;
 }

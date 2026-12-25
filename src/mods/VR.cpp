@@ -3603,6 +3603,7 @@ std::optional<std::string> VR::initialize_openxr() {
                     XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
                     XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME,
                     XR_KHR_VISIBILITY_MASK_EXTENSION_NAME,
+                    XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME,
                     uevr::steam_frame::extension
                     // To be seen if we need more!
                 };
@@ -9877,9 +9878,9 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_steady_camera->draw("Stalker 2: Steady Camera");
                 ImGui::TextWrapped("The view no longer sways while sprinting, and firing no longer turns it to the side.");
                 m_shared_eyes->draw("Experimental Single-Pass Stereo (both eyes in one draw)");
-                m_quad_views->draw("Experimental Eye-Tracked Quad Views");
+                m_quad_views->draw("Eye-Tracked Quad Views");
                 m_quad_frame_warp->draw("Quad Views: Frame Warp");
-                ImGui::TextWrapped("Much faster. One eye is drawn a frame, the other is made from it and from its own last picture. Needs DLSS.");
+                ImGui::TextWrapped("Much faster. One eye is drawn a frame, the other is made from it and from its own last picture. Needs DLSS or FSR.");
                 m_quad_warp_automatic->draw("Quad Views: Frame Warp, Switch by Itself");
                 ImGui::TextWrapped("Draws both sharp areas while your headset's rate holds, and only one eye a frame when it would not. Now: %s.",
                     !uevr::quad_views::g_warp_automatic.load() ? "not in use" : uevr::quad_views::WarpChoice::get().sharp() ? "both sharp areas drawn" : "one eye a frame");
@@ -9900,9 +9901,9 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_quad_wide_size->draw("Quad Views: Surroundings Resolution (%)");
                 ImGui::TextWrapped("Lower is faster. The first sets how large the sharp area around your gaze is, the second how fine the picture outside it is. While quad views are on, Single-Pass Stereo is not used: they have their own.");
                 ImGui::TextWrapped("%s", m_fake_stereo_hook != nullptr ? m_fake_stereo_hook->get_quad_views_status() : "Default off.");
-                m_quad_outer_level->draw("Quad Views: DLSS Outside the Sharp Area");
+                m_quad_outer_level->draw("Quad Views: DLSS / FSR Outside the Sharp Area");
                 m_quad_edge_rr->draw("Quad Views: Ray Reconstruction Outside the Sharp Area");
-                ImGui::TextWrapped("The sharp area keeps the level set in the game, DLAA for example. Only levels below the game's have an effect.");
+                ImGui::TextWrapped("The sharp area keeps the level set in the game, DLAA or native FSR for example. If the game's level is lower than this one, everything uses the game's. Ray Reconstruction is DLSS only.");
                 m_quad_fast_dlss->draw("Quad Views: Faster DLSS Outside the Sharp Area");
                 m_quad_fast_dlss_all->draw("Quad Views: Faster DLSS Everywhere");
                 ImGui::TextWrapped("Uses NVIDIA's older and faster DLSS model. Everywhere is faster still, but the sharp area gets a little softer.");

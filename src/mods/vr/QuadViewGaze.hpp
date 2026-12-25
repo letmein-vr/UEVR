@@ -77,4 +77,19 @@ inline std::optional<std::array<Point, 2>> layer_tangents(const GazeLayerSnapsho
     }
     return out;
 }
+
+// The gaze as tangents from straight ahead of an eye (x right, y up). Both rotations are in the head's space: with canted
+// screens an eye's own "ahead" is not the head's.
+template <typename Q> std::optional<Point> direction_tangents(const Q& gaze, const Q& eye) {
+    const auto length = [](const Q& q) { return q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w; };
+    if (!(std::abs(length(gaze) - 1) < 0.05f) || !(std::abs(length(eye) - 1) < 0.05f)) { return std::nullopt; }
+    // The gaze seen from the eye: the eye's rotation undone. Its forward is -z.
+    const Q e{-eye.x, -eye.y, -eye.z, eye.w};
+    const Q q{e.w * gaze.x + e.x * gaze.w + e.y * gaze.z - e.z * gaze.y, e.w * gaze.y - e.x * gaze.z + e.y * gaze.w + e.z * gaze.x,
+        e.w * gaze.z + e.x * gaze.y - e.y * gaze.x + e.z * gaze.w, e.w * gaze.w - e.x * gaze.x - e.y * gaze.y - e.z * gaze.z};
+    const float x = -2 * (q.x * q.z + q.w * q.y), y = -2 * (q.y * q.z - q.w * q.x), z = 1 - 2 * (q.x * q.x + q.y * q.y);
+    if (!(z > 0.1f)) { return std::nullopt; }
+    return Point{x / z, y / z};
+}
+
 } // namespace uevr::quad_views

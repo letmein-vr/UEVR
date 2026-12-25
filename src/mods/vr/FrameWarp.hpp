@@ -19,6 +19,7 @@
 #include <wrl/client.h>
 
 #include "DlssPreset.hpp"
+#include "FsrInput.hpp"
 #include "QuadViews.hpp"
 #include "WarpRecorder.hpp"
 
@@ -66,7 +67,16 @@ inline std::array<float, 4> way_seen(const std::array<double, 3>& from, const st
 // The game's movement for DLSS, and what is needed to tell a thing's own from the camera's.
 struct Movement { ID3D12Resource* texture{}; uint32_t x{}, y{}; ViewSize size{}; std::array<float, 2> scale{}; WarpView now{}, then{}; uint32_t frames{2}; std::array<double, 3> last_body{}; };
 
-// ---- The depth of the picture being drawn, taken where DLSS is given it ----
+// What an upscaler is given for one view.
+struct UpscalerInput {
+    ID3D12Resource* depth{}; uint32_t x{}, y{}; ViewSize size{}, out{}; // Where the view is in the depth, and what it comes out as.
+    std::array<float, 2> shake{};
+    ID3D12Resource* movement{}; uint32_t move_x{}, move_y{}; std::array<float, 2> move_scale{};
+    bool fine_movement{}; // It may have a texel for every pixel made, not for every texel of the depth.
+    bool inner{}, right{}; // Which view, and whether it lies in the right eye's column.
+};
+
+// ---- The depth of the picture being drawn, taken where DLSS or FSR is given it ----
 class DepthTap {
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 public:
@@ -97,45 +107,52 @@ public:
     // Before the game's own call. Changes the list's compute state and heaps, as DLSS itself is about to.
     // `frame`: the one being drawn, if known. True: the movement in the parameters was replaced; give it back with `give_back`.
     ID3D12Resource* take(ID3D12GraphicsCommandList* list, NgxParameters* parameters, const std::optional<DrawnFrame>& frame = {}) {
+        UpscalerInput in{};
+        if (list == nullptr || parameters == nullptr || parameters->Get("Depth", &in.depth) != FastDlssHint::OK) { return nullptr; }
+        parameters->Get("DLSS.Input.Depth.Subrect.Base.X", &in.x);
+        parameters->Get("DLSS.Input.Depth.Subrect.Base.Y", &in.y);
+        if (parameters->Get("DLSS.Render.Subrect.Dimensions.Width", &in.size.w) != FastDlssHint::OK || parameters->Get("DLSS.Render.Subrect.Dimensions.Height", &in.size.h) != FastDlssHint::OK) { return nullptr; }
+        parameters->Get("Jitter.Offset.X", &in.shake[0]);
+        parameters->Get("Jitter.Offset.Y", &in.shake[1]);
+        if (parameters->Get("MotionVectors", &in.movement) != FastDlssHint::OK) { in.movement = nullptr; }
+        parameters->Get("DLSS.Input.MV.SubrectBase.X", &in.move_x); parameters->Get("DLSS.Input.MV.SubrectBase.Y", &in.move_y);
+        parameters->Get("MV.Scale.X", &in.move_scale[0]); parameters->Get("MV.Scale.Y", &in.move_scale[1]);
+        if (parameters->Get("OutWidth", &in.out.w) != FastDlssHint::OK || parameters->Get("OutHeight", &in.out.h) != FastDlssHint::OK) { in.out = {}; }
+        in.fine_movement = true;
+        in.inner = in.y != 0; in.right = in.x != 0; // Every view at its place in one large depth.
+        auto* const right = take(list, in, frame);
+        if (right == nullptr) { return nullptr; }
+        parameters->Set("MotionVectors", right);
+        return in.movement;
+    }
+    // The same for any upscaler. What comes back is the movement to give it instead, in state NON_PIXEL_SHADER_RESOURCE, or nothing.
+    ID3D12Resource* take(ID3D12GraphicsCommandList* list, const UpscalerInput& in, const std::optional<DrawnFrame>& frame) {
         const auto inner_y = m_inner_y.load();
-        ID3D12Resource* depth{};
-        if (inner_y == 0 || list == nullptr || parameters == nullptr || parameters->Get("Depth", &depth) != FastDlssHint::OK || depth == nullptr) { return nullptr; }
-        unsigned int x{}, y{};
-        ViewSize size{};
-        parameters->Get("DLSS.Input.Depth.Subrect.Base.X", &x);
-        parameters->Get("DLSS.Input.Depth.Subrect.Base.Y", &y);
-        if (parameters->Get("DLSS.Render.Subrect.Dimensions.Width", &size.w) != FastDlssHint::OK || parameters->Get("DLSS.Render.Subrect.Dimensions.Height", &size.h) != FastDlssHint::OK) { return nullptr; }
-        std::array<float, 2> shake{};
-        parameters->Get("Jitter.Offset.X", &shake[0]);
-        parameters->Get("Jitter.Offset.Y", &shake[1]);
+        if (inner_y == 0 || list == nullptr || in.depth == nullptr) { return nullptr; }
+        auto shake = in.shake;
         for (auto& s : shake) { s *= float(shake_sign.load()); }
         // By the frame itself, where it is known: when the kind changes, the wish is already the next frame's. With both sharp areas
         // drawn each is in its own eye's column; the depth of this frame's eye is kept only if one eye alone may come next.
         const bool known = frame && frame->eye, both = known && frame->both_centres;
-        if (y != 0 && !m_inner.load() && (!known || both)) { return nullptr; }
-        if ((x != 0) != (y != 0 && both && *frame->eye == 1)) { return nullptr; } // The left column only: all there is with one eye drawn.
+        if (in.inner && !m_inner.load() && (!known || both)) { return nullptr; }
+        if (in.right != (in.inner && both && *frame->eye == 1)) { return nullptr; } // The left column only: all there is with one eye drawn.
         Movement move{};
-        ID3D12Resource* const games = [&]() -> ID3D12Resource* {
-            if (!frame || !frame->eye) { return nullptr; }
-            const auto view = view_of(*frame->eye, y != 0);
-            ID3D12Resource* texture{};
-            if (!frame->drawn_before[view] || frame->frame - *frame->drawn_before[view] > 3 || parameters->Get("MotionVectors", &texture) != FastDlssHint::OK) { return nullptr; }
-            move = {texture, 0, 0, size, {1, 1}, frame->views[view], frame->before[view], frame->frame - *frame->drawn_before[view], frame->last_body};
-            parameters->Get("DLSS.Input.MV.SubrectBase.X", &move.x); parameters->Get("DLSS.Input.MV.SubrectBase.Y", &move.y);
-            parameters->Get("MV.Scale.X", &move.scale[0]); parameters->Get("MV.Scale.Y", &move.scale[1]);
+        [&] {
+            if (!frame || !frame->eye || in.movement == nullptr) { return; }
+            const auto view = view_of(*frame->eye, in.inner);
+            const auto size = in.size;
+            if (!frame->drawn_before[view] || frame->frame - *frame->drawn_before[view] > 3) { return; }
+            move = {in.movement, in.move_x, in.move_y, size, in.move_scale, frame->views[view], frame->before[view], frame->frame - *frame->drawn_before[view], frame->last_body};
             // Finer than the depth: one for every pixel DLSS makes.
-            ViewSize out{};
-            const auto desc = texture->GetDesc();
-            if (parameters->Get("OutWidth", &out.w) != FastDlssHint::OK || parameters->Get("OutHeight", &out.h) != FastDlssHint::OK || out.w > desc.Width || out.h > desc.Height) { out = {uint32_t(desc.Width), desc.Height}; }
+            auto out = in.out;
+            const auto desc = in.movement->GetDesc();
+            if (out.w == 0 || out.h == 0 || out.w > desc.Width || out.h > desc.Height) { out = {uint32_t(desc.Width), desc.Height}; }
             // Such a texture holds this one view, in its shape; the coarse ones are as large as the whole grid.
-            if (move.x == 0 && move.y == 0 && out.w * 5 > size.w * 6 && out.w * 2 <= size.w * 7 && desc.Width * 2 <= size.w * 7 && std::abs(double(out.h) - double(out.w) * size.h / size.w) < 3) { move.size = out; }
+            if (in.fine_movement && move.x == 0 && move.y == 0 && out.w * 5 > size.w * 6 && out.w * 2 <= size.w * 7 && desc.Width * 2 <= size.w * 7 && std::abs(double(out.h) - double(out.w) * size.h / size.w) < 3) { move.size = out; }
             for (auto& s : move.scale) { s *= float(sign.load()); }
-            return texture;
         }();
-        const bool right = copy(list, depth, x, y, size, y == 0 ? 0 : inner_y, y != 0, shake, move);
-        if (!right || !correct.load()) { return nullptr; }
-        parameters->Set("MotionVectors", m_right_move[y != 0].Get());
-        return games;
+        const bool right = copy(list, in.depth, in.x, in.y, in.size, in.inner ? inner_y : 0, in.inner, shake, move);
+        return right && correct.load() ? m_right_move[in.inner].Get() : nullptr;
     }
     std::atomic<bool> correct{true}; // Give DLSS the corrected movement.
     std::atomic<int> sign{1}, shake_sign{1}; // To find out how the game counts.

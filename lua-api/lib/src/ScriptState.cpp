@@ -147,7 +147,7 @@ void ScriptState::gc_data_changed(GarbageCollectionData data) {
         lua_gc(m_lua, LUA_GCGEN, data.gc_minor_multiplier, data.gc_major_multiplier);
         break;
     case ScriptState::GarbageCollectionMode::INCREMENTAL:
-        lua_gc(m_lua, LUA_GCINC);
+        lua_gc(m_lua, LUA_GCINC, 0, 0, 11); // Pause and speed as they are; steps of 2 KB, so that the time budget is kept.
         break;
     default:
         lua_gc(m_lua, LUA_GCGEN, data.gc_minor_multiplier, data.gc_major_multiplier);
@@ -189,7 +189,9 @@ void ScriptState::on_frame() {
                     lua_gc(m_lua, LUA_GCSTEP, 1);
                 } else if (m_gc_pacer.due((size_t)lua_gc(m_lua, LUA_GCCOUNT))) {
                     while (true) {
-                        if (lua_gc(m_lua, LUA_GCSTEP, 1) != 0) {
+                        // 0: one small step. Any other number has Lua make up for everything since the last time at once, and with its
+                        // own collector stopped that is the whole clean-up: 3 ms in one frame, every 150 frames.
+                        if (lua_gc(m_lua, LUA_GCSTEP, 0) != 0) {
                             m_gc_pacer.finished((size_t)lua_gc(m_lua, LUA_GCCOUNT));
                             break;
                         }

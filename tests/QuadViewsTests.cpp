@@ -5,6 +5,7 @@
 #include "mods/vr/SteadyCamera.hpp"
 #include "mods/vr/HeldController.hpp"
 #include "mods/vr/DlssPreset.hpp"
+#include "mods/vr/FsrInput.hpp"
 #include <deque>
 #include <map>
 #include <string>
@@ -1127,6 +1128,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    { // The gaze of an OpenXR runtime: a rotation in the head's space, seen from each eye.
+        struct Q { float x, y, z, w; };
+        const auto turn = [](float yaw, float pitch) { // Left and up, in degrees: yaw, then pitch.
+            const float y = yaw * 0.0087266463f, p = pitch * 0.0087266463f;
+            return Q{std::cos(y) * std::sin(p), std::sin(y) * std::cos(p), -std::sin(y) * std::sin(p), std::cos(y) * std::cos(p)};
+        };
+        const auto is = [](const std::optional<Point>& p, float x, float y) { return p && std::fabs(p->x - x) < 0.001f && std::fabs(p->y - y) < 0.001f; };
+        const Q ahead{0, 0, 0, 1};
+        EXPECT(is(direction_tangents(ahead, ahead), 0, 0));
+        EXPECT(is(direction_tangents(turn(-20, 0), ahead), 0.36397f, 0)); // To the right.
+        EXPECT(is(direction_tangents(turn(0, 10), ahead), 0, 0.17633f)); // Up.
+        EXPECT(is(direction_tangents(ahead, turn(10, 0)), 0.17633f, 0)); // The left eye of a canted headset looks outward: ahead lies to its right.
+        EXPECT(is(direction_tangents(turn(10, 0), turn(10, 0)), 0, 0));
+        EXPECT(is(direction_tangents(turn(-15, 8), turn(-15, 0)), 0, 0.14054f));
+        EXPECT(!direction_tangents(turn(170, 0), ahead) && !direction_tangents(Q{}, ahead) && !direction_tangents(Q{NAN, 0, 0, 1}, ahead));
+    }
+
     { // SteamVR without OpenXR: angles, gaze and head positions. The numbers are a Bigscreen Beyond 2's.
         namespace sv = uevr::steamvr;
         const auto l = sv::lens_of({-1.413f, 0.896f, -1.346f, 0.939f}), r = sv::lens_of({-0.915f, 1.393f, -1.332f, 0.958f});
@@ -1203,6 +1221,21 @@ int main(int argc, char** argv) {
         // The outer views' own level: only below the game's, and only once that is known.
         EXPECT(outer_share(0, 1) == 0 && outer_share(3, 0) == 0 && outer_share(3, 1) == 0.5f && outer_share(1, 0.667f) == 0 && outer_share(3, 0.667f) == 0.5f && outer_share(3, 0.334f) == 0 && outer_share(99, 1) == 0);
         EXPECT(level_number(1) == 5 && level_number(OUTER_LEVELS[1]) == 2 && level_number(OUTER_LEVELS[2]) == 1 && level_number(OUTER_LEVELS[3]) == 0 && level_number(OUTER_LEVELS[4]) == 3);
+        // FSR's views: told apart by their size, or by their order where the sizes are alike; calls for other pictures do not count.
+        {
+            const ViewSize a{940, 940}, b{1130, 1130}, other{512, 512};
+            const auto is = [](const std::optional<FsrViews::View>& v, bool inner, uint32_t number) { return v && v->inner == inner && v->number == number; };
+            FsrViews views{};
+            EXPECT(is(views.next(7, a, a, b), false, 0) && is(views.next(7, b, a, b), true, 0) && !views.next(7, other, a, b) && is(views.next(7, a, a, b), false, 1) && is(views.next(7, b, a, b), true, 1));
+            EXPECT(is(views.next(8, a, a, b), false, 0) && is(views.next(8, b, a, b), true, 0) && is(views.next(8, b, a, b), true, 1));
+            EXPECT(is(views.next(9, a, a, a), false, 0) && is(views.next(9, a, a, a), true, 0) && is(views.next(9, a, a, a), false, 1) && is(views.next(9, a, a, a), true, 1));
+            views.three_views(true);
+            EXPECT(is(views.next(10, a, a, a), false, 0) && is(views.next(10, a, a, a), true, 0) && is(views.next(10, a, a, a), true, 1) && !views.next(10, {}, {}, {}));
+            FfxUpscale call{}; call.output.w = 800; call.output.h = 600;
+            EXPECT((made_size(call) == ViewSize{800, 600})); call.to = a; EXPECT(made_size(call) == a);
+            // Balanced outside, whatever the game's level: never above it.
+            EXPECT(outer_share(2, 1) == 0.58f && outer_share(2, 0.667f) == 0.58f && outer_share(2, 0.588f) == 0 && outer_share(2, 0.5f) == 0 && outer_share(2, 0.334f) == 0);
+        }
         std::array<float, 0x200 / 4> options{};
         EXPECT(find_share_override(options.data()) == nullptr);
         options[0x140 / 4] = 1; options[0x164 / 4] = 90; options[0x180 / 4] = -1; options[0x184 / 4] = options[0x188 / 4] = 1;

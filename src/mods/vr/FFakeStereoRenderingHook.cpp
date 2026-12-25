@@ -172,6 +172,7 @@
 #include "utility/DiagnosticChange.hpp"
 #include "QuadViews.hpp"
 #include "QuadViewGaze.hpp"
+#include "EyeGaze.hpp"
 #include "Stalker2QuadCode.hpp"
 #include "CommandListHooks.hpp"
 #include "Stalker2Pipelines.hpp"
@@ -6027,6 +6028,11 @@ void update_gaze() {
         sample = qv::layer_tangents(snapshot, (double)(now.QuadPart - (int64_t)snapshot.published_qpc) * 1000.0 / (double)frequency.QuadPart);
     }
 
+    if (auto& vr = VR::get(); !sample && vr->get_runtime() != nullptr && vr->get_runtime()->is_openxr()) {
+        sample = qv::EyeGaze::get().sample();
+        if (static bool told{}; sample && !std::exchange(told, true)) { SPDLOG_INFO("[QuadViews] Gaze from the headset's OpenXR runtime"); }
+    }
+
     if (auto& vr = VR::get(); vr->get_runtime() != nullptr && vr->get_runtime()->is_openvr()) {
         static uevr::steamvr::GazeSource source{};
         const auto openvr = vr->get_openvr_runtime();
@@ -6314,7 +6320,69 @@ uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::q
     if (games != nullptr) { SPDLOG_INFO_EVERY_N_SEC(30, "[QuadViews] Movement put right for DLSS, {} pictures so far", tap.corrected.load()); }
     return result;
 }
-// The outer views' own DLSS level. An outer view and its inner one are drawn with one call and so with one set of texture
+// ---- The same for FSR, see FsrInput.hpp ----
+safetyhook::InlineHook g_run_fsr_hook{};
+std::atomic<int> g_fsr_frames{}; // Counts down once a frame: above nought the game uses FSR.
+
+uint32_t run_fsr(void** context, const uevr::quad_views::FfxHeader* asked) {
+    using namespace uevr::quad_views;
+    if (asked == nullptr || asked->type != FfxUpscale::TYPE) { return g_run_fsr_hook.call<uint32_t>(context, asked); }
+    static FsrViews views{}; // One thread at a time records what goes to the queue in order.
+    static std::mutex mutex{};
+    auto call = *reinterpret_cast<const FfxUpscale*>(asked);
+    const uint32_t frame = g_last_presented.load() + 1 + g_test_move_lag.load();
+    std::optional<DrawnFrame> drawn{};
+    { std::scoped_lock lock{g_drawn_mutex}; if (const auto& d = g_drawn[frame % g_drawn.size()]; d && d->frame == frame) { drawn = d; } }
+    const auto view = [&] { std::scoped_lock lock{mutex}; views.three_views(drawn && drawn->both_centres); return views.next(frame, made_size(call), g_dlss_outer.load(), g_dlss_inner.load()); }();
+    if (!view) { return g_run_fsr_hook.call<uint32_t>(context, asked); }
+    g_fsr_frames.store(30);
+    const float share = float(call.from.w) / float(made_size(call).w);
+    if (view->inner && share > 0) { g_games_share.store(share); }
+    static std::array<std::atomic<uint32_t>, 2> said{};
+    const auto movement = call.movement.resource != nullptr ? call.movement.resource->GetDesc() : D3D12_RESOURCE_DESC{};
+    if (said[view->inner].exchange(call.from.w) != call.from.w) {
+        SPDLOG_INFO("[QuadViews] FSR for the {} view: {}x{} from {}x{}; depth {}x{} state {}, movement {}x{} format {} scale {} {}", view->inner ? "inner" : "outer", made_size(call).w, made_size(call).h, call.from.w, call.from.h,
+            call.depth.w, call.depth.h, call.depth.state, movement.Width, movement.Height, int(movement.Format), call.movement_scale[0], call.movement_scale[1]);
+    }
+    if (g_test_move_trace.load() > 0) {
+        --g_test_move_trace;
+        SPDLOG_INFO("[MoveTrace] fsr frame {} known {} eye {} inner {} number {}, jitter {} {}, reset {}, thread {}", frame, drawn.has_value(), drawn && drawn->eye ? int(*drawn->eye) : -1, view->inner, view->number, call.shake[0], call.shake[1], call.reset, GetCurrentThreadId());
+    }
+    if ((call.depth.state & FFX_COMPUTE_READ) != 0 && (call.movement.state & FFX_COMPUTE_READ) != 0) {
+        const bool one_eye = drawn && drawn->eye;
+        UpscalerInput in{};
+        in.depth = call.depth.resource; in.size = call.from; in.out = made_size(call); in.shake = call.shake;
+        in.movement = call.movement.resource; in.move_scale = call.movement_scale;
+        in.inner = view->inner;
+        // Each view has a depth of its own here, so its eye goes by the order.
+        in.right = !one_eye ? view->number == 1 : view->inner && drawn->both_centres && ((*drawn->eye ^ view->number) & 1) == 1;
+        auto& tap = DepthTap::get();
+        tap.shake_sign.store(g_test_shake_sign.load());
+        tap.sign.store(g_test_move_sign.load());
+        tap.correct.store(g_test_right_movement.load());
+        // Two inner views with one eye drawn: the second is the other eye's, and is left alone.
+        if (auto* const right = !one_eye || view->number == 0 ? tap.take(static_cast<ID3D12GraphicsCommandList*>(call.list), in, drawn) : nullptr; right != nullptr) {
+            call.movement.resource = right;
+            call.movement.state = FFX_COMPUTE_READ;
+            SPDLOG_INFO_EVERY_N_SEC(30, "[QuadViews] Movement put right for FSR, {} pictures so far", tap.corrected.load());
+        }
+    }
+    const auto result = g_run_fsr_hook.call<uint32_t>(context, &call.header);
+    if (result != 0) { SPDLOG_INFO_EVERY_N_SEC(5, "[QuadViews] FSR refused a view: {}", result); }
+    return result;
+}
+
+void install_fsr() {
+    static int tries{};
+    if (g_run_fsr_hook || tries >= 3) { return; }
+    const auto ffx = GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll"); // Only there once the game has loaded it.
+    if (ffx == nullptr) { return; }
+    ++tries;
+    if (auto* const target = GetProcAddress(ffx, "ffxDispatch"); target != nullptr) { g_run_fsr_hook = safetyhook::create_inline((void*)target, (void*)&run_fsr); }
+    SPDLOG_INFO("[QuadViews] FSR: {}", g_run_fsr_hook ? "ready" : "not available");
+}
+
+// The outer views' own DLSS or FSR level. An outer view and its inner one are drawn with one call and so with one set of texture
 // samplers. The engine makes those sharper the lower a view's level is, which would make the sharp area shimmer: both get the inner one's.
 void update_outer_level(uint32_t level) {
     static std::optional<float> before{};
@@ -6324,15 +6392,24 @@ void update_outer_level(uint32_t level) {
     static uint32_t refused_level{};
     if (g_outer_refused.exchange(false)) { refused_level = level; SPDLOG_WARN("[QuadViews] DLSS does not take the outer views' level: back to the game's own"); }
     if (level != refused_level) { refused_level = 0; }
+    const bool fsr = g_fsr_frames.load() > 0;
+    if (fsr) { --g_fsr_frames; }
+    // Neither of the two any more: XeSS and the engine's own have no level for a single view.
+    static bool neither{};
+    if (static uint32_t looks{}; looks++ % 90 == 0) {
+        auto* const dlss = sdk::find_validated_ue55_console_variable(L"r.NGX.DLSS.Enable");
+        neither = !fsr && dlss != nullptr && dlss->TryGetInt() == 0;
+    }
+    if (neither && !fsr) { g_games_share.store(0); }
     const float games = g_games_share.load();
     float share = level != 0 && level == refused_level ? 0.0f : uevr::quad_views::outer_share(level, games);
     // Instances are made for one size: without new ones the views would stand still.
-    if (share > 0 && share != g_outer_share.load() && sdk::find_validated_ue55_console_variable(L"r.NGX.DLSS.Preset") == nullptr) { share = 0; }
-    if (g_outer_share.exchange(share) != share) { g_refused.store(0); g_renew_dlss.store(true); SPDLOG_INFO("[QuadViews] Outer views are drawn at {} of their size, the game's own level is {}", share > 0 ? share : games, games); }
+    if (!fsr && share > 0 && share != g_outer_share.load() && sdk::find_validated_ue55_console_variable(L"r.NGX.DLSS.Preset") == nullptr) { share = 0; }
+    if (g_outer_share.exchange(share) != share) { g_refused.store(0); g_renew_dlss.store(!fsr); SPDLOG_INFO("[QuadViews] Outer views are drawn at {} of their size, the game's own level is {}", share > 0 ? share : games, games); }
     // Now and then, at the start above all, they are still made for the size before: again, until they fit.
     static uint32_t unfit{};
     const float made = g_outer_made.load(), wanted = share > 0 ? share : games;
-    if (made > 0 && wanted > 0 && std::abs(made - wanted) > 0.02f) { if (++unfit % 60 == 0 && unfit < 1200) { SPDLOG_INFO("[QuadViews] DLSS outside is made for {} instead of {}: again", made, wanted); g_renew_dlss.store(true); } }
+    if (!fsr && made > 0 && wanted > 0 && std::abs(made - wanted) > 0.02f) { if (++unfit % 60 == 0 && unfit < 1200) { SPDLOG_INFO("[QuadViews] DLSS outside is made for {} instead of {}: again", made, wanted); g_renew_dlss.store(true); } }
     else { unfit = 0; }
     if (share <= 0 && !before) { return; }
     const float limit = share > 0 ? std::log2(games) - 0.3f : 0.0f; // 0.3: the engine's r.ViewTextureMipBias.Offset.
@@ -6368,7 +6445,7 @@ bool frame_warp_ready(bool wanted, bool centre) {
     tap.want(g_frame.layout().outer_h, centre);
     const auto taken = tap.taken();
     if (taken != last) { last = taken; last_frame = g_frame_count; ++steady; }
-    else if (g_frame_count - last_frame > 10) { steady = 0; } // DLSS was switched off, say.
+    else if (g_frame_count - last_frame > 10) { steady = 0; } // DLSS or FSR was switched off, say.
     return steady >= 20;
 }
 
@@ -6466,6 +6543,7 @@ bool begin_frame(bool view_states_ready) {
 
     if (stalker2_is_ue554_dx12_runtime()) {
         install_game_changes();
+        install_fsr();
     }
 
     const auto runtime = vr->get_runtime();
@@ -27071,7 +27149,7 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor_impl(sdk::FScen
         // The engine's own rule makes every view after the first SECONDARY to view 0. Each eye needs its own pair.
         set_effective_stereo_pass(uevr::quad_views::is_inner(last_index) ? EStereoscopicPass::eSSP_SECONDARY : EStereoscopicPass::eSSP_PRIMARY);
         init_options->set_scene_state(quad_view_hooks::g_histories.pick(last_index, init_options_scene_state));
-        if (const float share = quad_view_hooks::g_outer_share.load(); share > 0 && !uevr::quad_views::is_inner(last_index)) {
+        if (const float share = quad_view_hooks::g_outer_share.load(); share > 0 && !uevr::quad_views::is_inner(quad_view_hooks::g_frame.view(last_index))) { // Of three views the last is an inner one.
             quad_share_override = quad_view_hooks::share_override(init_options);
             if (quad_share_override != nullptr) { *quad_share_override = share; }
             else { SPDLOG_WARN_ONCE("[QuadViews] The view's own render size was not found: the outer views keep the game's DLSS level"); }

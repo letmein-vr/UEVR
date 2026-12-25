@@ -129,7 +129,7 @@ private:
 
     // Garbage collection budget in microseconds.
     const ModSlider::Ptr m_gc_budget {
-        ModSlider::create(generate_name("GarbageCollectionBudget"), 0.0f, 2000.0f, 1000.0f)
+        ModSlider::create(generate_name("GarbageCollectionBudget"), 0.0f, 2000.0f, 250.0f)
     };
 
     const ModSlider::Ptr m_gc_minor_multiplier {
