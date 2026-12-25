@@ -19,6 +19,7 @@
 #include "mods/vr/Borderlands4Slate.hpp"
 #include "mods/vr/UE58OwnedUITexture.hpp"
 #include "mods/vr/CompatibilityPolicy.hpp"
+#include "mods/vr/RHICommandListHead.hpp"
 #include "mods/vr/StellarBladeRendererEntry.hpp"
 #include "mods/vr/HiFiRushRendererEntry.hpp"
 #include "mods/vr/SifuRendererEntry.hpp"
@@ -2670,6 +2671,48 @@ void test_ktjl_hook_contracts() {
 #include "UE59BinaryTests.hpp"
 #include "UE59NativeFamilyTests.hpp"
 
+void test_rhi_command_list_head() {
+    constexpr uintptr_t vtable = 0x7000;
+    uintptr_t list[16]{}, first[2]{vtable}, last[2]{vtable}, freed[2]{vtable}, freed_next[2]{vtable};
+    const auto at = [](uintptr_t* p) { return reinterpret_cast<uintptr_t>(p); };
+    const auto read = [](uintptr_t address, uintptr_t& value) { value = *reinterpret_cast<uintptr_t*>(address); return true; };
+    const auto valid = [&](uintptr_t command) {
+        return (command == at(first) || command == at(last) || command == at(freed) || command == at(freed_next)) &&
+            *reinterpret_cast<uintptr_t*>(command) == vtable;
+    };
+    const auto find = [&] { return uevr::rhi_command_list::find_root_offset(at(list), read, valid); };
+
+    first[1] = at(last);
+    list[0] = at(first); list[1] = at(&last[1]);
+    expect(find() == size_t{0}, "UE5.0-5.4 command list at the start");
+    list[0] = at(first); list[1] = at(&first[1]); first[1] = 0;
+    expect(find() == size_t{0}, "command list holding one command");
+
+    // UE5.5: allocator first. Its cursor (Top) and end point at freed commands that still look valid.
+    uintptr_t page_end[2]{0x1234, 0x5678};
+    freed[1] = at(freed_next);
+    first[1] = at(last);
+    list[0] = at(freed); list[1] = at(page_end);
+    list[5] = at(first); list[6] = at(&last[1]);
+    expect(find() == size_t{0x28}, "UE5.5 command list behind an allocator with leftover commands");
+
+    // UE5.6: RenderTexture_RenderThread gets the graph builder, with the list at +0xc0.
+    using uevr::rhi_command_list::Argument;
+    uintptr_t builder[40]{};
+    const auto classify = [&](uintptr_t* argument) { return uevr::rhi_command_list::classify_argument(at(argument), read, valid); };
+    builder[0x18] = at(list);
+    expect(classify(builder) == Argument::builder, "UE5.6 graph builder is told apart from a command list");
+    expect(classify(list) == Argument::list, "a command list passed directly is left alone");
+    builder[0x18] = at(builder);
+    expect(classify(builder) == Argument::unknown, "a builder pointing at itself is not followed");
+    builder[0x18] = 0;
+    expect(classify(builder) == Argument::unknown && classify(nullptr) == Argument::unknown, "no list, nothing to use");
+    list[5] = 0; list[6] = at(&list[5]);
+    expect(!find(), "empty command list stays unproven");
+    builder[0x18] = at(list);
+    expect(classify(builder) == Argument::unknown, "graph builder with an empty list is tried again later");
+}
+
 int main(int argc, char** argv) {
     mib_chase_hud_tests::run(expect);
     desktop_spectator_tests::run(expect);
@@ -2743,6 +2786,7 @@ int main(int argc, char** argv) {
     test_ghost_bootstrap_projection_readiness();
     test_stalker2_lazy_ghost_bootstrap();
     test_ue58_render_pose_fallback();
+    test_rhi_command_list_head();
     test_bodycam_owned_texture_layout();
     test_hellraiser_owned_capture_layout();
     test_bodycam_native_fix_pre_exposure_pairing();

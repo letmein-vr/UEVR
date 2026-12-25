@@ -67,6 +67,7 @@
 #include "UObjectHook.hpp"
 #include "GameSpecific.hpp"
 #include "vr/KtjLOpenXRFactory.hpp"
+#include "vr/GameQueue.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -8987,6 +8988,34 @@ void VR::update_camera_data(int frame_count) {
         EyeIndex nEye = (m_render_frame_count % 2 == m_left_eye_interval) ? EyeLeft : EyeRight;
         EyeIndex nEyeOther = (m_render_frame_count % 2 == m_left_eye_interval) ? EyeRight : EyeLeft;
 
+        MatrixPair view_to_world{};
+        {
+            std::scoped_lock _{render_view_mtx};
+            const auto lag = last_update_matrix_frame_count[nEye] - last_update_camera_data_frame_count;
+            view_to_world = render_view_inv_matrix[nEye][std::clamp(lag, 0, 2) / 2];
+        }
+
+        // The origin moves along with the player. The frames before have to move to the new one too, or everything looks
+        // as if it had jumped by the difference, over 100 m, since then.
+        if (view_to_world.origin != camera_data_origin) {
+            const auto offset = glm::vec4{glm::vec3{camera_data_origin - view_to_world.origin}, 0.0f};
+            const auto move = [&](glm::mat4& to_world, glm::mat4& to_view) {
+                if (to_world[3][3] != 0.0f) { // set before
+                    to_world[3] += offset;
+                    to_view = glm::inverse(to_world);
+                }
+            };
+            for (int i = 0; i < 2; ++i) {
+                move(cameraData[i].srcViewToWorldMatrix, cameraData[i].srcWorldToViewMatrix);
+                move(cameraData[i].destViewToWorldMatrix, cameraData[i].destWorldToViewMatrix);
+                move(cameraDataForMV[i].srcViewToWorldMatrix, cameraDataForMV[i].srcWorldToViewMatrix);
+                move(cameraDataForMV[i].srcViewToWorldMatrixPrev, cameraDataForMV[i].srcWorldToViewMatrixPrev);
+                move(cameraDataForMV[i].destViewToWorldMatrix, cameraDataForMV[i].destWorldToViewMatrix);
+                move(cameraDataForMV[i].destViewToWorldMatrixPrev, cameraDataForMV[i].destWorldToViewMatrixPrev);
+            }
+            camera_data_origin = view_to_world.origin;
+        }
+
         cameraDataForMV[nEye].srcWorldToViewMatrixPrev = cameraData[nEye].srcWorldToViewMatrix;
         cameraDataForMV[nEye].srcViewToWorldMatrixPrev = cameraData[nEye].srcViewToWorldMatrix;
         cameraDataForMV[nEye].srcViewToClipMatrixPrev = cameraData[nEye].srcViewToClipMatrix;
@@ -9002,13 +9031,10 @@ void VR::update_camera_data(int frame_count) {
         cameraDataForMV[nEyeOther].destViewToClipMatrixPrev = cameraData[nEye].srcViewToClipMatrix;
         cameraDataForMV[nEyeOther].destClipToViewMatrixPrev = cameraData[nEye].srcClipToViewMatrix;
 
-        auto offset = last_update_matrix_frame_count[nEye] - last_update_camera_data_frame_count;
-        offset = std::clamp(offset, 0, 2) / 2;
-
         cameraData[nEye].camWorldToViewMatrix = glm::mat4(); // not used
         cameraData[nEye].camViewToWorldMatrix = glm::mat4(); // not used
-        cameraData[nEye].destViewToWorldMatrix = render_view_inv_matrix[nEye][offset].other;
-        cameraData[nEye].srcViewToWorldMatrix = render_view_inv_matrix[nEye][offset].curr;
+        cameraData[nEye].destViewToWorldMatrix = view_to_world.other;
+        cameraData[nEye].srcViewToWorldMatrix = view_to_world.curr;
         cameraData[nEye].destWorldToViewMatrix = glm::inverse(cameraData[nEye].destViewToWorldMatrix);
         cameraData[nEye].srcWorldToViewMatrix = glm::inverse(cameraData[nEye].srcViewToWorldMatrix);
 
@@ -9216,6 +9242,19 @@ void VR::on_present() {
 
     update_camera_data(m_render_frame_count);
 
+    // From before the wait for the headset until UEVR's copies are submitted, in every rendering method.
+    const bool hold_game_queue = g_framework->is_dx12();
+    if (hold_game_queue) {
+        vrmod::GameQueue::get().install(g_framework->get_d3d12_hook()->get_command_queue());
+        vrmod::GameQueue::get().begin_present();
+    }
+    utility::ScopeGuard game_queue_guard{[&]() {
+        if (hold_game_queue) {
+            const auto& hook = g_framework->get_d3d12_hook();
+            vrmod::GameQueue::get().end_present(hook->get_device(), hook->get_command_queue());
+        }
+    }};
+
     const auto renderer = g_framework->get_renderer_type();
     vr::EVRCompositorError e = vr::EVRCompositorError::VRCompositorError_None;
 
@@ -9311,6 +9350,16 @@ void VR::on_post_present() {
     const auto completed_present_frame = m_frame_count;
     pacing_post_present.data().domain = completed_present_frame >= 0 ? utility::pacing::Domain::uevr_render : utility::pacing::Domain::unknown;
     pacing_post_present.data().frame = completed_present_frame;
+    if (is_using_afw()) {
+        // Each Present has to move on to the other eye. If it does not, the next frame is warped with the wrong eye's camera.
+        static uint32_t presents = 0, wrong_eye = 0;
+        presents++;
+        wrong_eye += (completed_present_frame - m_render_frame_count) % 2 == 0 ? 1 : 0;
+        if (presents == 1000) {
+            SPDLOG_INFO("[AFW] Frame order: {} of the last {} frames did not switch eyes", wrong_eye, presents);
+            presents = wrong_eye = 0;
+        }
+    }
     m_render_frame_count = completed_present_frame;
     if (m_fake_stereo_hook != nullptr) {
         m_fake_stereo_hook->observe_native_frame_present(completed_present_frame);

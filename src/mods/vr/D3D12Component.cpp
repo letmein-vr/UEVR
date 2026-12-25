@@ -5321,8 +5321,12 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     // #Frame Warp Module End
     // #############################
 
+    // A frame presented twice is still one eye's: is_afr is off for it, and the other eye would get half of the back buffer
+    // and the left one the picture warped for the right one.
+    const bool afw_repeated_frame = is_using_afw && is_same_frame;
+
     // If m_frame_count is even, we're rendering the left eye.
-    if (is_left_eye_frame) {
+    if (is_left_eye_frame || (afw_repeated_frame && nEye == EyeLeft)) {
         m_submitted_left_eye = true;
 
         // OpenXR texture
@@ -5448,7 +5452,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             }};
 
-            if (is_actually_afr && !is_afr && !m_submitted_left_eye) {
+            if (is_actually_afr && !is_afr && !m_submitted_left_eye && !afw_repeated_frame) {
                 D3D12_BOX src_box{};
                 src_box.left = 0;
                 src_box.top = 0;
@@ -5492,7 +5496,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                     src_box.front = 0;
                     src_box.back = 1;
                 } else if (!vr->is_extreme_compatibility_mode_enabled()) {
-                    if (!is_afr && !dead_island_2_synced_current_eye_source && !nascar_synced_current_eye_source) {
+                    if (!is_afr && !afw_repeated_frame && !dead_island_2_synced_current_eye_source && !nascar_synced_current_eye_source) {
                         src_box.left = m_backbuffer_size[0] / 2;
                         src_box.right = m_backbuffer_size[0];
                         src_box.top = 0;
@@ -5685,7 +5689,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                     //return e; // dont return because it will just completely stop us from even getting to the right eye which could be catastrophic
                 }
             }
-            if (!is_afr) {
+            if (!is_afr && !afw_repeated_frame) {
                 if (native_stereo_packet == nullptr || m_scene_capture_tex.texture.Get() == nullptr) {
                     m_openvr.copy_right(backbuffer.Get(), scene_source_state);
                 } else {

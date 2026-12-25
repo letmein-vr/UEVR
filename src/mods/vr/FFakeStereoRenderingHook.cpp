@@ -127,6 +127,7 @@
 #include "GalacticRacerRenderTargets.hpp"
 #include "GalacticRacerNativeFix.hpp"
 #include "GalacticRacerRHICommand.hpp"
+#include "RHICommandListHead.hpp"
 #include "GalacticRacerBinkSeek.hpp"
 #include "GalacticRacerBink.hpp"
 #include "HalloweenNativeFix.hpp"
@@ -10871,6 +10872,19 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
 
     reason = nullptr;
     return true;
+}
+
+bool read_rhi_pointer(uintptr_t address, uintptr_t& value) {
+    if (!is_readable_process_range(address, sizeof(value))) {
+        return false;
+    }
+    value = *reinterpret_cast<uintptr_t*>(address);
+    return true;
+}
+
+bool is_rhi_command(uintptr_t command) {
+    const char* reason{};
+    return is_probable_new_rhi_command(reinterpret_cast<sdk::FRHICommandBase_New*>(command), reason);
 }
 
 bool swgr_rhi_command_layout_validated() {
@@ -30981,8 +30995,30 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
                 SPDLOG_INFO_ONCE("[Everspace2][UE5.5][RHICommandList] Using source-validated Root offset 0x28");
             }
 
-            auto l = (sdk::FRHICommandListBase*)((uintptr_t)command_list + actual_offset);
             const auto is_ue5 = g_hook->has_double_precision();
+
+            // UE5: find the list by its structure. The scan further down only looks at the first command and depends on
+            // leftover memory, so in some sessions it settled on a wrong offset. Poses were then published by the render
+            // thread for the whole session, and AFR/AFW frames could be taken for the other eye.
+            if (is_ue5 && !analyzed_root_already) {
+                constexpr uint32_t MAX_UNPROVEN_FRAMES = 300;
+                static uint32_t unproven_frames = 0;
+
+                const auto offset = uevr::rhi_command_list::find_root_offset((uintptr_t)command_list, read_rhi_pointer, is_rhi_command);
+
+                if (offset) {
+                    actual_offset = *offset;
+                    analyzed_root_already = true;
+                    SPDLOG_INFO("[RHICommandList] Found the command list at offset 0x{:x} after {} frame(s)", *offset, unproven_frames + 1);
+                } else if (++unproven_frames <= MAX_UNPROVEN_FRAMES) {
+                    vr->get_runtime()->enqueue_render_poses(frame_count + compensation);
+                    return;
+                } else {
+                    SPDLOG_WARN_ONCE("[RHICommandList] No command list found in {} frames, using the first-command scan", MAX_UNPROVEN_FRAMES);
+                }
+            }
+
+            auto l = (sdk::FRHICommandListBase*)((uintptr_t)command_list + actual_offset);
 
             if (l != nullptr && l->root != nullptr && ((uintptr_t)l->root & (sizeof(void*) - 1)) == 0) {
                 auto new_root = (sdk::FRHICommandBase_New*)l->root;
@@ -33435,10 +33471,12 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
 
         glm::mat4 view_inv_matrix = glm::translate(glm::mat4(1.0f), cam_pos) * view_to_world;
         glm::mat4 view_inv_matrix_other = glm::translate(glm::mat4(1.0f), cam_pos_other) * view_to_world_other;
+        std::scoped_lock _{vr->render_view_mtx};
         vr->render_view_inv_matrix[true_index][2] = vr->render_view_inv_matrix[true_index][1];
         vr->render_view_inv_matrix[true_index][1] = vr->render_view_inv_matrix[true_index][0];
         vr->render_view_inv_matrix[true_index][0].curr = view_inv_matrix;
         vr->render_view_inv_matrix[true_index][0].other = view_inv_matrix_other;
+        vr->render_view_inv_matrix[true_index][0].origin = vr->view_matrix_origin_offset;
         vr->last_update_matrix_frame_count[true_index] = g_frame_count;
     }
 
@@ -33777,6 +33815,24 @@ __forceinline void FFakeStereoRenderingHook::render_texture_render_thread(FFakeS
             SPDLOG_INFO_ONCE("[UE5.8][RHICommandList] Unwrapped RenderTexture RDG +0xc0; retaining live Root +0x28 ownership validation");
         } else {
             SPDLOG_WARN_ONCE("[UE5.8][RHICommandList] RDG command list unverified/unavailable; using direct frame assignment and retrying next callback");
+        }
+    }
+    if (input == p::Input::LegacyRHI && is_ue_5_6_dx12_backend()) {
+        namespace list = uevr::rhi_command_list;
+        static auto argument = list::Argument::unknown;
+
+        if (argument == list::Argument::unknown) {
+            argument = list::classify_argument(reinterpret_cast<uintptr_t>(command_input), read_rhi_pointer, is_rhi_command);
+            if (argument != list::Argument::unknown) {
+                SPDLOG_INFO("[UE5.6][RHICommandList] RenderTexture_RenderThread passes {}",
+                    argument == list::Argument::builder ? "the graph builder, using the command list in it" : "the command list");
+            }
+        }
+
+        if (argument == list::Argument::builder) {
+            uintptr_t in_builder{};
+            read_rhi_pointer(reinterpret_cast<uintptr_t>(command_input) + list::builder_list_offset, in_builder);
+            rhi_command_list = reinterpret_cast<FRHICommandListImmediate*>(in_builder);
         }
     }
     g_hook->get_slate_thread_worker()->execute(rhi_command_list);

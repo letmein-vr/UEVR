@@ -101,7 +101,9 @@ public:
     struct MatrixPair {
         Matrix4x4f curr;
         Matrix4x4f other;
+        glm::dvec3 origin{}; // view_matrix_origin_offset the two are relative to
     };
+    std::mutex render_view_mtx{}; // written by the game thread, read by the RHI thread: render_view_inv_matrix and the counts
     MatrixPair render_view_inv_matrix[2][3]{};
     MatrixPair render_projection_matrix[2]{};
     int last_update_matrix_frame_count[2] = {0, 0};
@@ -113,6 +115,7 @@ public:
     // fc8de10; kept in double so the subtraction happens before narrowing to float.
     glm::dvec3 view_matrix_origin_offset{};
 
+    glm::dvec3 camera_data_origin{}; // the one cameraData and cameraDataForMV are relative to
     int last_update_camera_data_frame_count = 0;
     void update_camera_data(int frame_count);
 
