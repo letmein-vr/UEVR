@@ -70,7 +70,10 @@
 #include "vr/KtjLOpenXRFactory.hpp"
 #include "vr/CommandListHooks.hpp"
 #include "vr/DriverThreads.hpp"
+#include "vr/FrameArrivalWatch.hpp"
 #include "vr/UploadMemory.hpp"
+#include "vr/QuestChecks.hpp"
+#include "vr/VisibleCheck.hpp"
 #include "vr/StallWatch.hpp"
 #include "vr/GameQueue.hpp"
 
@@ -5363,6 +5366,7 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     ZoneScopedN(__FUNCTION__);
     uevr::quad_views::StallWatch::get().tick();
     uevr::quad_views::DriverThreads::run();
+    uevr::quad_views::VisibleCheck::new_frame();
 
     // Exact Native selection excludes optional Mono/DIBR modes on every branch.
     const auto letterbox_runtime = get_runtime();
@@ -8942,7 +8946,20 @@ void VR::on_frame() {
                     if (name == "right_movement") { uevr::quad_views::g_test_right_movement.store(value != 0); }
                     if (name == "seen_materials") { uevr::quad_views::g_test_seen_materials.store(value != 0); }
                     if (name == "driver_threads") { uevr::quad_views::DriverThreads::g_most.store(int(value)); }
+                    if (name == "arrival_report") { uevr::quad_views::FrameArrivalWatch::get().report_now(); }
+                    if (name == "wait_apart") {
+                        m_native_openxr_wait_only->value() = value != 0;
+                        if (m_openxr) {
+                            const auto& handoff = m_openxr->native_wait_only_handoff;
+                            spdlog::info("[WaitApart] now {}: {}; so far {} waits on its own thread, {} taken back", value != 0, native_openxr_wait_only_status(), handoff.worker_waits(), handoff.cooperative_waits());
+                        }
+                    }
                     if (name == "keep_upload") { uevr::quad_views::UploadMemory::g_keep.store(value != 0); }
+                    if (name == "spread_quests") { uevr::quad_views::QuestChecks::g_spread.store(value != 0); }
+                    if (name == "quest_report") { uevr::quad_views::QuestChecks::g_report.store(true); }
+                    if (name == "same_camera") { uevr::quad_views::VisibleCheck::g_keep.store(value != 0); }
+                    if (name == "camera_check") { uevr::quad_views::VisibleCheck::g_check.store(value != 0); }
+                    if (name == "camera_report") { uevr::quad_views::VisibleCheck::g_report.store(true); }
                     if (name == "spread_sky") { uevr::quad_views::g_test_spread_sky.store(value != 0); }
                     if (name == "frame_lock") { uevr::frame_lock::g_wanted = value != 0; }
                     if (name == "speed_test") { uevr::quad_views::SpeedTest::get().request(); }

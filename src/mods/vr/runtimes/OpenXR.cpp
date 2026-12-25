@@ -26,6 +26,7 @@
 #include "../../VR.hpp"
 #include "../../../utility/Logging.hpp"
 #include "../../../utility/PacingRecorder.hpp"
+#include "../FrameArrivalWatch.hpp"
 #include "OpenXR.hpp"
 #include "../NativeOpenXRArrayPolicy.hpp"
 #include "../SteamFrameBindings.hpp"
@@ -1444,6 +1445,7 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
         }
 
         this->frame_state = local_frame_state;
+        uevr::quad_views::FrameArrivalWatch::get().waited(local_frame_state.predictedDisplayTime);
         this->waited_frame = frame_count ? *frame_count : this->last_submit_state.frame_count > 0 ? this->last_submit_state.frame_count + 1 : 0;
 
         // Initialize all the existing frame states if they aren't already so we don't get some random error when calling xrEndFrame
@@ -4266,6 +4268,11 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     //spdlog::info("[VR] display time diff: {}", pipelined_frame_state.predictedDisplayTime - this->frame_state.predictedDisplayTime);
     //spdlog::info("[VR] Ending frame, {} layers", frame_end_info.layerCount);
     //spdlog::info("[VR] Ending frame, layer ptr: {:x}", (uintptr_t)frame_end_info.layers);
+
+    if (g_framework->is_dx12() && !layers.empty()) {
+        const auto& hook = g_framework->get_d3d12_hook();
+        uevr::quad_views::FrameArrivalWatch::get().handed(hook->get_device(), hook->get_command_queue(), frame_end_info.displayTime, this->frame_state.predictedDisplayPeriod);
+    }
 
     this->begin_profile();
     const auto collect_frame_timing = collect_openxr_frame_timing();

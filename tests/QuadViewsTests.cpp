@@ -11,6 +11,9 @@
 #include <string>
 #include "mods/vr/Stalker2QuadCode.hpp"
 #include "mods/vr/UploadMemoryCode.hpp"
+#include "mods/vr/FrameArrival.hpp"
+#include "mods/vr/QuestChecksPace.hpp"
+#include "mods/vr/SameCamera.hpp"
 #include "mods/vr/InnerSkip.hpp"
 #include "mods/vr/SpeedTest.hpp"
 #include "mods/vr/WarpChoice.hpp"
@@ -407,6 +410,115 @@ int main(int argc, char** argv) {
         std::copy(s2::CLIPMAP_LOOKUP.begin(), s2::CLIPMAP_LOOKUP.end(), code.begin() + 300);
         EXPECT(!s2::find_clipmap_lookup(code)); // Two of them: do not guess.
 
+        // How early pictures reach the headset.
+        {
+            uevr::quad_views::ArrivalCounts counts{};
+            constexpr int64_t MS = 1000000, PERIOD = 11111111;
+            for (int64_t i = 1; i <= 100; ++i) {
+                const auto display = i * PERIOD + 1000 * MS;
+                counts.waited(display, display - 15 * MS);
+                counts.arrived(display, PERIOD, display - 5 * MS, i <= 4 ? display + MS : display - 4 * MS); // Four came after their time.
+            }
+            counts.arrived(0, PERIOD, 1, 1); // No time known: not counted.
+            EXPECT(counts.frames() == 100);
+            const auto text = counts.text();
+            EXPECT(text.find("100 frames of 11.1 ms") == 0 && text.find("start 15.0 / 15.0 / 15.0") != text.npos && text.find("handed over 5.0 / 5.0 / 5.0") != text.npos);
+            EXPECT(text.find("finished 4.0 / 4.0 / -1.0") != text.npos && text.find("less than 1.0 ms left: 4.0%") != text.npos && text.find("less than 5.0 ms left: 100.0%") != text.npos);
+            EXPECT(counts.frames() == 0);
+            counts.arrived(5000 * MS, PERIOD, 4990 * MS, std::nullopt); // A picture nobody waited for, and the card did not answer.
+            EXPECT(counts.text().find("start ?, handed over 10.0 / 10.0 / 10.0, finished ? ms") != std::string::npos);
+        }
+
+        // Quest checks: a round about every 33 ms at any frame rate, never more time than the game gives, none left out.
+        for (const double frame : {1 / 240.0, 1 / 90.0, 1 / 60.0, 1 / 45.0, 1 / 30.0, 1 / 20.0}) {
+            for (const int32_t items : {1, 7, 550, 3000}) {
+                uevr::quad_views::QuestChecksPace pace{};
+                std::vector<int> age(items);
+                size_t next{};
+                int oldest{};
+                double most{};
+                for (int f = 0; f < 600; ++f) {
+                    const auto each = 7.0 * (1.0 + 0.5 * ((f / 37) % 3)); // Ticks a check: some moments are slower.
+                    const auto limit = pace.slice(9000);
+                    EXPECT(limit > 0 && limit <= 9000);
+                    for (auto& a : age) { ++a; }
+                    uint32_t count{};
+                    for (double t = 0.0; t <= double(limit) && count < uint32_t(items); t += each) { oldest = f > 60 ? (std::max)(oldest, age[next]) : 0; age[next] = 0; next = (next + 1) % items; ++count; }
+                    pace.done(items, count, int64_t(count * each), frame);
+                    if (f > 60) { most += count; }
+                }
+                if (items == 3000) { continue; } // More than the game's own limit allows: only that limit counts.
+                const auto rounds = 1.0 / 30.0 / frame;
+                EXPECT(oldest <= std::ceil(rounds) * 1.6 + 1);
+                EXPECT(most / 539.0 <= items); EXPECT(items < 100 || rounds <= 1.0 || most / 539.0 < items / rounds * 1.15 + 1);
+                EXPECT(rounds > 1.0 || oldest == 1); // Slow frames: all of them, as in the game.
+            }
+        }
+        {
+            uevr::quad_views::QuestChecksPace pace{};
+            EXPECT(pace.slice(9000) == 9000 && pace.slice(0) == 0 && pace.slice(-1) == -1);
+            pace.done(550, 550, 3900, 1 / 90.0);
+            EXPECT(pace.slice(0) == 0 && pace.slice(-1) > 0 && pace.slice(-1) < 1500 && pace.slice(100) == 100);
+            pace.done(0, 0, 0, 1 / 90.0);
+            EXPECT(pace.slice(9000) == 9000);
+            pace.done(550, 550, 3900, 0.0); // The first frame after a load: nothing to go by yet.
+            EXPECT(pace.slice(9000) == 9000);
+            std::vector<uint8_t> text(700, 0x41);
+            const uint8_t start[]{0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8, 1, 0, 0}, list[]{0x8B, 0x71, 0x50, 0xC6, 0x41, 0x70, 1, 0x85, 0xF6, 0x0F, 0x8E}, limit[]{0x49, 0x8B, 0x45, 8, 0x48, 0x83, 0xF8, 0xFF};
+            const auto put = [&](size_t at) { std::copy(std::begin(start), std::end(start), text.begin() + at); std::copy(std::begin(list), std::end(list), text.begin() + at + 0x40); std::copy(std::begin(limit), std::end(limit), text.begin() + at + 0x7A); };
+            EXPECT(!uevr::quad_views::QuestChecksPace::find(text));
+            put(101);
+            EXPECT(uevr::quad_views::QuestChecksPace::find(text) == 101);
+            put(400);
+            EXPECT(!uevr::quad_views::QuestChecksPace::find(text));
+        }
+
+        // The camera's answer: only for the very same question, and never into the next frame.
+        {
+            using Same = uevr::quad_views::SameCamera;
+            Same same{};
+            std::array<uint8_t, Same::ANSWER> made{}, got{};
+            for (size_t i = 0; i < made.size(); ++i) { made[i] = uint8_t(i * 7); }
+            Same::Asked asked{}; asked.player = &same; asked.size = {1920, 1080}; asked.part = {0, 0, 1, 1}; asked.view[95] = 3;
+            EXPECT(!same.find(asked, got.data()));
+            same.keep(asked, made.data(), 1);
+            EXPECT(same.find(asked, got.data()) == uint8_t(1) && got == made);
+            for (int change = 0; change < 8; ++change) {
+                auto other = asked;
+                switch (change) {
+                case 0: other.player = nullptr; break; case 1: other.window = &same; break; case 2: other.controller = &same; break; case 3: other.camera = &same; break;
+                case 4: other.size[1] = 1081; break; case 5: other.part[2] = 0.5; break; case 6: other.view[0] ^= 1; break; case 7: other.view[95] ^= 1; break;
+                }
+                got.fill(9);
+                EXPECT(!same.find(other, got.data()) && got[0] == 9 && got.back() == 9);
+            }
+            same.new_frame();
+            EXPECT(!same.find(asked, got.data()));
+            std::array<double, 43> one{}, two{};
+            one[10] = 1.0; two = one;
+            EXPECT(Same::difference(one.data(), two.data()) == 0.0);
+            two[3] = 5.0; EXPECT(Same::difference(one.data(), two.data()) == 0.0);
+            two[10] = 1.25; EXPECT(Same::difference(one.data(), two.data()) == 0.25);
+            two[40] = 1.0; EXPECT(Same::difference(one.data(), two.data()) > 1e8);
+            two = one; two[20] = std::nan(""); EXPECT(Same::difference(one.data(), two.data()) > 1e8);
+            std::vector<uint8_t> text(200, 0x48);
+            const uint8_t call[]{0x48, 0x8B, 0x01, 0x4C, 0x89, 0xFA, 0x41, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x90, 0x78, 0x03, 0, 0, 0x66, 0x44, 0x0F, 0x28};
+            EXPECT(!Same::find_calls(text));
+            std::copy(std::begin(call), std::end(call), text.begin() + 178); // At the very end.
+            EXPECT(!Same::find_calls(text)); // Only one of the two.
+            auto other = std::to_array(call);
+            other[3] = 0x48; other[5] = 0xDA;
+            std::copy(other.begin(), other.end(), text.begin() + 60);
+            const auto both = Same::find_calls(text);
+            EXPECT(both && both->visible == 190 && both->on_screen == 72);
+            std::copy(std::begin(call), std::end(call), text.begin() + 20);
+            EXPECT(!Same::find_calls(text));
+            const auto bytes = Same::call_to(0x140000001ull, 0x140001006ull);
+            const std::array<uint8_t, 6> expected{0xE8, 0, 0x10, 0, 0, 0x90};
+            EXPECT(bytes && *bytes == expected);
+            EXPECT(!Same::call_to(0x140000000ull, 0x240000000ull));
+        }
+
         // How long the game keeps empty upload blocks.
         {
             using Upload = uevr::quad_views::UploadMemoryCode;
@@ -722,6 +834,10 @@ int main(int argc, char** argv) {
             EXPECT(gates.size() == stalker2::LUMEN_GATES && lookup);
             const auto upload = uevr::quad_views::UploadMemoryCode::find(code);
             EXPECT(upload && address(*upload) == 0x140047ab4ull);
+            const auto camera = uevr::quad_views::SameCamera::find_calls(code);
+            EXPECT(camera && address(camera->visible) == 0x1421DF921ull && address(camera->on_screen) == 0x1422AA3DFull);
+            const auto quests = uevr::quad_views::QuestChecksPace::find(code);
+            EXPECT(quests && address(*quests) == 0x142637ECCull);
             const auto sun_mask = stalker2::find_sun_mask(code);
             EXPECT(sun_mask && address(*sun_mask) == 0x140284cdfull);
             const auto depth = stalker2::find_depth_pass(code), main = stalker2::find_main_pass(code), create = stalker2::find_create_view_buffers(code);
