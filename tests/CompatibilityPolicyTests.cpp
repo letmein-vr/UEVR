@@ -9,6 +9,7 @@
 #include <sdk/FSceneViewFamily.hpp>
 #include <sdk/FSceneViewLayoutPolicy.hpp>
 #include <sdk/MafiaDiscovery.hpp>
+#include <sdk/ObjectNameFilter.hpp>
 #include "../dependencies/submodules/UESDK/tests/GloryFNameDiscoveryTests.hpp"
 
 #include "mods/GameSpecific.hpp"
@@ -20,6 +21,8 @@
 #include "mods/vr/UE58OwnedUITexture.hpp"
 #include "mods/vr/CompatibilityPolicy.hpp"
 #include "mods/vr/RHICommandListHead.hpp"
+#include "mods/vr/ControllerMovement.hpp"
+#include "mods/vr/UploadMemoryPolicy.hpp"
 #include "mods/vr/StellarBladeRendererEntry.hpp"
 #include "mods/vr/HiFiRushRendererEntry.hpp"
 #include "mods/vr/SifuRendererEntry.hpp"
@@ -2671,6 +2674,64 @@ void test_ktjl_hook_contracts() {
 #include "UE59BinaryTests.hpp"
 #include "UE59NativeFamilyTests.hpp"
 
+void test_object_name_filter() {
+    using sdk::object_name_filter::collect;
+    const auto find = [](std::wstring_view name) -> std::optional<int32_t> {
+        if (name == L"Actor") { return 7; }
+        if (name == L"/Script/Engine") { return 8; }
+        if (name == L"My.Dotted Name") { return 9; }
+        if (name == L"/Engine/Transient.Thing_C_0") { return 0; }
+        return 0;
+    };
+
+    const auto actor = collect(L"Class /Script/Engine.Actor", find);
+    expect(actor.usable && actor.contains(7) && !actor.contains(8), "An object is searched by its own name");
+    const auto package = collect(L"Package /Script/Engine", find);
+    expect(package.usable && package.contains(8), "A package has no outer");
+    const auto dotted = collect(L"My Class /Game/Map.My.Dotted Name", find);
+    expect(dotted.usable && dotted.contains(9), "Names and classes may hold spaces and dots");
+    const auto missing = collect(L"Class /Script/Engine.NotThere", find);
+    expect(missing.usable && missing.indices.empty(), "An unknown name needs no search");
+
+    expect(!collect(L"Actor", find).usable, "Text without a class is searched in full");
+    expect(!collect(L"Class /Script/Engine.<InvalidName>", find).usable, "Placeholders are searched in full");
+    expect(!collect(L"Class /Script/Engine.None", find).usable, "None is searched in full");
+    expect(!collect(L"Class /Script/Engine.none_12", find).usable, "Numbered None is searched in full");
+    expect(collect(L"Class /Script/Engine.NoneSuch", find).usable, "Only None itself is special");
+    expect(!collect(L"Class /Script/Engine.", find).usable, "An empty name is searched in full");
+    expect(!collect(L"Class /Script/" + std::wstring(1100, L'a'), find).usable, "Names too long for the name table are not looked up");
+    expect(!collect(L"Class /Script/Engine.Actor", [](std::wstring_view) { return std::optional<int32_t>{}; }).usable,
+        "Without a name lookup everything is searched in full");
+}
+
+void test_upload_memory_policy() {
+    using namespace vrmod::upload_memory;
+    constexpr uint64_t gb = 1024ull * 1024 * 1024;
+    expect(choose_frames(game_frames, 16 * gb, true) == keep_frames, "Upload blocks are kept with enough memory");
+    expect(choose_frames(game_frames, 2 * gb, true) == game_frames, "Between the limits freeing goes on");
+    expect(choose_frames(keep_frames, 2 * gb, true) == keep_frames, "Between the limits keeping goes on");
+    expect(choose_frames(keep_frames, gb, true) == game_frames, "Low memory gives the blocks back");
+    expect(choose_frames(keep_frames, 16 * gb, false) == game_frames, "Switched off, the game does it its own way");
+    expect(choose_frames(keep_frames, 0, true) == game_frames, "Unknown memory counts as low");
+}
+
+void test_controller_movement() {
+    vrmod::ControllerMovement movement{};
+    const glm::quat still{1.0f, 0.0f, 0.0f, 0.0f};
+    const auto turned = [](float degrees) { return glm::angleAxis(glm::radians(degrees), glm::vec3{0.0f, 1.0f, 0.0f}); };
+
+    expect(!movement.update(0, {}, still), "The first pose is no movement");
+    expect(!movement.update(0, {0.002f, 0.0f, 0.0f}, still), "Tracking noise is no movement");
+    expect(movement.update(0, {0.004f, 0.0f, 0.0f}, still), "Slow movement adds up");
+    expect(!movement.update(0, {0.004f, 0.0f, 0.0f}, still), "Lying still is no movement");
+    expect(!movement.update(0, {0.004f, 0.0f, 0.0f}, turned(0.3f)), "A turn under half a degree is no movement");
+    expect(movement.update(0, {0.004f, 0.0f, 0.0f}, turned(0.7f)), "A turn over half a degree is movement");
+    expect(!movement.update(0, {0.004f, 0.0f, 0.0f}, -turned(0.7f)), "Both signs of a quaternion are the same turn");
+    expect(!movement.update(1, {1.0f, 0.0f, 0.0f}, still), "Hands are separate");
+    expect(!movement.update(1, {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f}, still), "Broken poses are ignored");
+    expect(!movement.update(2, {}, still), "There are two hands");
+}
+
 void test_rhi_command_list_head() {
     constexpr uintptr_t vtable = 0x7000;
     uintptr_t list[16]{}, first[2]{vtable}, last[2]{vtable}, freed[2]{vtable}, freed_next[2]{vtable};
@@ -2787,6 +2848,9 @@ int main(int argc, char** argv) {
     test_stalker2_lazy_ghost_bootstrap();
     test_ue58_render_pose_fallback();
     test_rhi_command_list_head();
+    test_object_name_filter();
+    test_upload_memory_policy();
+    test_controller_movement();
     test_bodycam_owned_texture_layout();
     test_hellraiser_owned_capture_layout();
     test_bodycam_native_fix_pre_exposure_pairing();

@@ -68,6 +68,7 @@
 #include "GameSpecific.hpp"
 #include "vr/KtjLOpenXRFactory.hpp"
 #include "vr/GameQueue.hpp"
+#include "vr/UploadMemory.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -5361,6 +5362,10 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
         letterbox_runtime && letterbox_runtime->loaded && is_hmd_active() && !m_disable_vr &&
         is_using_native_stereo() && !is_using_2d_screen() && !is_splitscreen_compatibility_enabled());
 
+    if (g_framework->is_dx12() && stalker2_native_fix_requires_same_pass_cached()) {
+        vrmod::UploadMemory::get().update(m_stalker2_keep_upload_memory->value());
+    }
+
     const auto now = std::chrono::steady_clock::now();
     const auto previous_engine_tick = m_last_engine_tick.load(std::memory_order_relaxed);
     const bool hitch_diagnostics_enabled = m_enable_hitch_diagnostics->value();
@@ -8183,6 +8188,24 @@ void VR::update_action_states(bool from_stalled_xinput) {
         actively_using_controller = true;
     }
 
+    // Aiming for a while without pressing anything is still using the controllers. Movement only keeps them in use, it never
+    // brings them back: one that is put down while playing on a gamepad must not take the aim over again when it is bumped.
+    if (m_controller_movement_is_activity->value() && is_using_controllers()) {
+        const int hands[]{get_left_controller_index(), get_right_controller_index()};
+
+        for (size_t hand = 0; hand < std::size(hands); ++hand) {
+            if (hands[hand] < 0) {
+                continue;
+            }
+
+            const auto transform = get_transform(hands[hand]);
+
+            if (m_controller_movement.update(hand, glm::vec3{transform[3]}, glm::quat{glm::extractMatrixRotation(transform)})) {
+                m_last_controller_update = std::chrono::steady_clock::now();
+            }
+        }
+    }
+
     bool retry_gamepad = false;
     {
         std::scoped_lock recovery_lock{m_gamepad_recovery_mtx};
@@ -9787,6 +9810,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             if (stalker2_native_fix_requires_same_pass_cached()) {
                 m_stalker2_native_stereo_primary_right_eye->draw("Stalker 2: Right Eye as PRIMARY (Native Fix off)");
                 ImGui::TextWrapped("Plain Native Stereo only. Builds the right-eye view as PRIMARY so it does not reuse the left eye's shadow/GI/distortion work.");
+                m_stalker2_keep_upload_memory->draw("Stalker 2: Keep Upload Memory");
+                ImGui::TextWrapped("The game frees upload memory after 20 unused frames and creates it again when it streams. This keeps it while more than 3 GB of memory are free, and gives it back below 1.5 GB. Uses system memory, not video memory.");
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");
                 ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix and OpenXR double-wide only. Requires a validated render/RHI transaction; otherwise retains the existing path. Owned pair reuse is bounded to three frames/100 ms and costs additional GPU memory/bandwidth.");
                 m_stalker2_sharpen_priority->draw("Experimental Stalker 2 Sharpening Priority");
@@ -10550,6 +10575,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         ImGui::Checkbox("Stereo Emulation Mode", &m_stereo_emulation_mode);
         ImGui::Checkbox("Wait for Present", &m_wait_for_present);
         m_controllers_allowed->draw("Controllers allowed");
+        m_controller_movement_is_activity->draw("Moving controllers count as used");
         ImGui::Checkbox("Controller test mode", &m_controller_test_mode);
         m_show_fps->draw("Show FPS");
         m_show_statistics->draw("Show Engine Statistics");

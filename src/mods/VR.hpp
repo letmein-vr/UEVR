@@ -43,6 +43,7 @@
 
 #include "PDAFWPlugin.h"
 
+#include "vr/ControllerMovement.hpp"
 #include "vr/UpscaleHelper.hpp"
 
 class VR : public Mod {
@@ -1373,6 +1374,7 @@ private:
     vr::VRInputValueHandle_t m_right_joystick{};
 
     std::chrono::steady_clock::time_point m_last_controller_update{};
+    vrmod::ControllerMovement m_controller_movement{};
     std::atomic<std::chrono::steady_clock::time_point> m_last_xinput_update{};
     std::atomic<std::chrono::steady_clock::time_point> m_last_xinput_spoof_sent{};
     std::chrono::steady_clock::time_point m_last_xinput_l3_r3_menu_open{};
@@ -1818,6 +1820,7 @@ private:
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
     // Stalker 2, plain Native Stereo (Native Fix off): construct the right-eye view as eSSP_PRIMARY so the
     // renderer does not take its SECONDARY-view sharing paths (black distortion, missing sun/GI, reflection artifacts).
+    const ModToggle::Ptr m_stalker2_keep_upload_memory{ ModToggle::create(generate_name("Stalker2KeepUploadMemory"), true) };
     const ModToggle::Ptr m_stalker2_native_stereo_primary_right_eye{ ModToggle::create(generate_name("Stalker2NativeStereoPrimaryRightEye"), true) };
     // DIAGNOSTIC (strip later): swap the eyes' x positions in the double-wide target (eyes appear swapped in the HMD).
     const ModToggle::Ptr m_stalker2_debug_swap_eye_rects{ ModToggle::create(generate_name("Stalker2DebugSwapEyeRects"), false) };
@@ -2152,6 +2155,7 @@ public:
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,
             *m_stalker2_native_stereo_primary_right_eye,
+            *m_stalker2_keep_upload_memory,
             *m_stalker2_debug_swap_eye_rects,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,
@@ -2198,6 +2202,7 @@ public:
             *m_show_fps,
             *m_show_statistics,
             *m_controllers_allowed,
+            *m_controller_movement_is_activity,
             *m_lerp_camera_pitch,
             *m_lerp_camera_yaw,
             *m_lerp_camera_roll,
@@ -2220,6 +2225,7 @@ public:
 private:
     bool m_stereo_emulation_mode{false}; // not a good config option, just for debugging
     bool m_wait_for_present{true};
+    const ModToggle::Ptr m_controller_movement_is_activity{ ModToggle::create(generate_name("ControllerMovementIsActivity"), true) };
     const ModToggle::Ptr m_controllers_allowed{ ModToggle::create(generate_name("ControllersAllowed"), true) };
     bool m_controller_test_mode{false};
     std::atomic<float> m_game_fov{0.0f};
