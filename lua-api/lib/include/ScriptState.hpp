@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ScriptGcPacer.hpp"
+#include "ScriptMemory.hpp"
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -70,7 +71,17 @@ public:
     auto& lua() { return m_lua; }
 
 private:
-    std::shared_ptr<sol::state> m_lua_impl{std::make_shared<sol::state>()};
+    // The memory goes after the state that lives in it.
+    struct StateInMemory {
+        ScriptMemory memory{};
+        sol::state state{sol::default_at_panic, &ScriptMemory::allocate, &memory};
+    };
+    static std::shared_ptr<sol::state> make_state() {
+        auto both = std::make_shared<StateInMemory>();
+        return {both, &both->state};
+    }
+
+    std::shared_ptr<sol::state> m_lua_impl{make_state()};
     sol::state& m_lua{*m_lua_impl.get()};
     std::shared_ptr<ScriptContext> m_context{nullptr};
 

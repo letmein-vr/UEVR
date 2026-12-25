@@ -30,6 +30,10 @@ namespace {
 // script file:line that defined the function, so the About tab shows which script
 // owns the Lua time instead of one aggregate PluginLoader row.
 size_t lua_callback_perf_slot(lua_State* L, const sol::reference& fn, const char* event) {
+    if (!uevr::perf::FrameProfiler::watched()) {
+        return 0;
+    }
+
     static std::mutex mtx{};
     static std::unordered_map<const char*, std::unordered_map<const void*, size_t>> slots{}; // By the literal itself: this runs for every callback, every frame.
 
@@ -681,7 +685,10 @@ int ScriptContext::setup_bindings() {
     );
 
     // get_fname() returns borrowed engine storage, not an OwnedFName value.
+    // key(): the engine's number for the name's text (without a trailing _123). It never stands for another text, so a script can
+    // remember what it found out about a name instead of making the text again every frame.
     m_lua.new_usertype<uevr::API::FName>("UEVR_FNameRef", sol::no_constructor,
+        "key", [](const uevr::API::FName& self) { return *reinterpret_cast<const uint32_t*>(&self); },
         "to_string", &uevr::API::FName::to_string
     );
 

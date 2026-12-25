@@ -772,6 +772,15 @@ bool is_current_stalker2_attachment(
     return state.component_identity_valid && sdk::is_current_object(state.component_identity);
 }
 
+// As utility::uobject::candidate::read, with a guarded copy instead of a system call: this runs for several objects a frame.
+bool read_candidate(uintptr_t address, void* output, size_t size) {
+    return utility::uobject::candidate::read_checked(address, output, size,
+        [](uintptr_t source, void* destination, size_t count, SIZE_T& copied) {
+            copied = seh_read(source, destination, count) ? count : 0;
+            return copied == count;
+        });
+}
+
 bool is_probably_uobject_layout(sdk::UObjectBase* object, uintptr_t* class_address = nullptr) {
     const auto object_address = (uintptr_t)object;
 
@@ -780,7 +789,7 @@ bool is_probably_uobject_layout(sdk::UObjectBase* object, uintptr_t* class_addre
         const utility::uobject::candidate::Layout layout{header.outer + sizeof(uintptr_t), header.uclass, header.name};
         if (utility::uobject::candidate::supported(layout)) {
             const auto klass = utility::uobject::candidate::class_pointer(
-                object_address, layout, utility::uobject::candidate::read);
+                object_address, layout, read_candidate);
             if (!klass) { return false; }
             if (class_address) { *class_address = *klass; }
             return true;
@@ -3293,21 +3302,25 @@ void UObjectHook::on_post_calculate_stereo_view_offset(void* stereo_device, cons
     VR::get()->set_aim_allowed(!any_adjusting);
 }
 
-// As USceneComponent::set_world_location, without going through float.
-static void place_exactly(sdk::USceneComponent* comp, const glm::dvec3& location) {
-    static const auto fn = sdk::USceneComponent::static_class()->find_function(L"K2_SetWorldLocation");
+// Location (without going through float) and rotation in one move: each move takes along everything attached to the component, and a
+// gun has some twenty parts.
+static void place_exactly(sdk::USceneComponent* comp, const glm::dvec3& location, const glm::vec3& rotation) {
+    static const auto fn = sdk::USceneComponent::static_class()->find_function(L"K2_SetWorldLocationAndRotation");
     static const auto hit = sdk::find_uobject<sdk::UScriptStruct>(L"ScriptStruct /Script/Engine.HitResult");
     static const auto vector = sdk::ScriptVector::static_struct();
 
     if (fn == nullptr || hit == nullptr || vector == nullptr || vector->get_struct_size() != sizeof(glm::dvec3)) {
         comp->set_world_location(glm::vec3{location}, false, false);
+        comp->set_world_rotation(rotation, false, false);
         return;
     }
 
-    // FVector, bool sweep, FHitResult, bool teleport; both off.
+    // FVector, FRotator (pitch, yaw, roll), bool sweep, FHitResult, bool teleport; both off.
+    const glm::dvec3 rotator{rotation};
     static thread_local std::vector<uint8_t> params{};
-    params.assign(sizeof(glm::dvec3) + 8 + size_t(hit->get_struct_size()) + 8, 0);
+    params.assign(2 * sizeof(glm::dvec3) + 8 + size_t(hit->get_struct_size()) + 8, 0);
     std::memcpy(params.data(), &location, sizeof(location));
+    std::memcpy(params.data() + sizeof(location), &rotator, sizeof(rotator));
     comp->process_event(fn, params.data());
 }
 
@@ -3792,8 +3805,7 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
                 state.visualizer_identity = {};
             }
 
-            place_exactly(comp, adjusted_location);
-            comp->set_world_rotation(adjusted_euler, false, false);
+            place_exactly(comp, adjusted_location, adjusted_euler);
         }
 
         if (!state.permanent) {
@@ -4530,7 +4542,7 @@ void UObjectHook::update_motion_controller_components(
         // transition. Validate FUObjectArray membership before touching any
         // field on a pointer retained by the class index.
         if (stalker2_guard) {
-            if (!is_live_uobject_array_member(mc) || !is_safe_uobject_candidate(*this, mc, true)) {
+            if (!is_live_uobject_array_member(mc) || !is_safe_uobject_candidate(*this, mc)) {
                 continue;
             }
 
@@ -4553,7 +4565,8 @@ void UObjectHook::update_motion_controller_components(
             continue;
         }
 
-        if (!sdk::UObjectReference{mc}.valid()) {
+        // Asked just above already with the guard on.
+        if (!stalker2_guard && !sdk::UObjectReference{mc}.valid()) {
             continue;
         }
 
@@ -4571,33 +4584,26 @@ void UObjectHook::update_motion_controller_components(
             const auto hand = mc->get_hand();
 
             if (hand == sdk::EControllerHand::Left) {
-                place_exactly(mc, left_hand_location);
-                mc->set_world_rotation(left_hand_euler, false);
+                place_exactly(mc, left_hand_location, left_hand_euler);
             } else if (hand == sdk::EControllerHand::Right) {
-                place_exactly(mc, right_hand_location);
-                mc->set_world_rotation(right_hand_euler, false);
+                place_exactly(mc, right_hand_location, right_hand_euler);
             }
         } else if (mc->has_motion_source()) {
             const auto& motion_source = mc->get_motion_source();
             const auto motion_source_str = motion_source.to_string();
 
             if (motion_source_str == L"Left") {
-                place_exactly(mc, left_hand_location);
-                mc->set_world_rotation(left_hand_euler, false);
+                place_exactly(mc, left_hand_location, left_hand_euler);
             } else if (motion_source_str == L"Right") {
-                place_exactly(mc, right_hand_location);
-                mc->set_world_rotation(right_hand_euler, false);
+                place_exactly(mc, right_hand_location, right_hand_euler);
             } else if (motion_source_str == L"Head" || motion_source_str == L"HMD") {
-                place_exactly(mc, hmd_location);
-                mc->set_world_rotation(hmd_euler, false);
+                place_exactly(mc, hmd_location, hmd_euler);
             }
         } else {
             if (mc->get_hand() == sdk::EControllerHand::Left) {
-                place_exactly(mc, left_hand_location);
-                mc->set_world_rotation(left_hand_euler, false);
+                place_exactly(mc, left_hand_location, left_hand_euler);
             } else if (mc->get_hand() == sdk::EControllerHand::Right) {
-                place_exactly(mc, right_hand_location);
-                mc->set_world_rotation(right_hand_euler, false);
+                place_exactly(mc, right_hand_location, right_hand_euler);
             }
         }
     }

@@ -1778,6 +1778,7 @@ void Framework::draw_ui() {
 
 void Framework::draw_frame_profiler() {
     auto& profiler = uevr::perf::FrameProfiler::get();
+    profiler.watch();
     auto entries = profiler.snapshot();
 
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {

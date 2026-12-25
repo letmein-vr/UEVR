@@ -51,6 +51,7 @@
 
 #include "Mods.hpp"
 #include "PluginLoader.hpp"
+#include "utility/GuardedCopy.hpp"
 
 UEVR_PluginVersion g_plugin_version{
     UEVR_PLUGIN_VERSION_MAJOR, UEVR_PLUGIN_VERSION_MINOR, UEVR_PLUGIN_VERSION_PATCH};
@@ -1168,7 +1169,7 @@ UEVR_OwnedFNameFunctions g_owned_fname_functions {
         try {
             sdk::OwnedFName value;
             if (!output || !source || capacity < sdk::FName::runtime_size() ||
-                !sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(source), &value, sdk::FName::runtime_size())) {
+                !utility::guarded_copy(&value, reinterpret_cast<uintptr_t>(source), sdk::FName::runtime_size())) {
                 return false;
             }
             return value.write_to(output, capacity);

@@ -167,6 +167,7 @@
 #include "Pre57SlateDiscovery.hpp"
 #include "Pre57SlateCode.hpp"
 #include "Subnautica2BetaSlate.hpp"
+#include "utility/GuardedCopy.hpp"
 #include "utility/ReadOnlyPointerAccessor.hpp"
 #include "utility/PageAccess.hpp"
 #include "utility/ImageCodeRanges.hpp"
@@ -9399,6 +9400,12 @@ bool is_probable_d3d_native_resource(void* native) {
         return false;
     }
 
+    // Asked several times a frame, nearly always for the same kind of resource; Direct3D's own libraries stay loaded.
+    static std::atomic<void*> known{};
+    if (known.load(std::memory_order_relaxed) == vtable) {
+        return true;
+    }
+
     const auto module = utility::get_module_within(vtable);
     if (!module) {
         return false;
@@ -9411,10 +9418,14 @@ bool is_probable_d3d_native_resource(void* native) {
 
     auto module_path_lower = std::string(*module_path);
     std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
-    return module_path_lower.ends_with("d3d12.dll") ||
+    const bool direct3d = module_path_lower.ends_with("d3d12.dll") ||
         module_path_lower.ends_with("d3d12core.dll") ||
         module_path_lower.ends_with("dxgi.dll") ||
         module_path_lower.ends_with("d3d12sdklayers.dll");
+    if (direct3d) {
+        known.store(vtable, std::memory_order_relaxed);
+    }
+    return direct3d;
 }
 
 bool ue58_try_get_d3d11_texture_desc(void* native, D3D11_TEXTURE2D_DESC& out_desc) {
@@ -9784,12 +9795,13 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
     return std::nullopt;
 }
 
-// The process's memory as sdk::discovery sees it, without asking the system again about the game's own code.
+// The process's memory as sdk::discovery sees it, without asking the system again about the game's own code, or for every field.
 sdk::discovery::Memory process_memory_with_known_code() {
     auto memory = sdk::discovery::process_memory();
     memory.executable = [](void* context, uintptr_t address, size_t size) {
         return utility::ImageCodeRanges::program().contains(address, size) || sdk::discovery::executable_image(context, address, size);
     };
+    memory.read = [](void*, uintptr_t address, void* output, size_t size) { return utility::guarded_copy(output, address, size); };
     return memory;
 }
 

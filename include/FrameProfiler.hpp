@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -40,7 +41,20 @@ public:
         return m_entries.size() - 1;
     }
 
+    // Measured only while someone looks at the numbers: the scripts alone pass hundreds of these places a frame.
+    static bool watched() { return s_watched.load(std::memory_order_relaxed); }
+
+    void watch() {
+        std::scoped_lock _{m_mutex};
+        m_watch_frames = 300;
+        s_watched.store(true, std::memory_order_relaxed);
+    }
+
     void add(size_t id, double us) {
+        if (!watched()) {
+            return;
+        }
+
         std::scoped_lock _{m_mutex};
 
         if (id < m_entries.size()) {
@@ -49,9 +63,19 @@ public:
     }
 
     void end_frame() {
+        if (!watched()) {
+            return;
+        }
+
         static const size_t interval_slot = slot("Frame.interval (wall clock, not mod work)");
 
         std::scoped_lock _{m_mutex};
+
+        if (m_watch_frames == 0 || --m_watch_frames == 0) {
+            s_watched.store(false, std::memory_order_relaxed);
+            m_last_frame_end = {};
+            return;
+        }
 
         const auto now = std::chrono::steady_clock::now();
         const bool roll_max = now - m_last_max_roll >= std::chrono::seconds(1);
@@ -124,11 +148,18 @@ public:
     public:
         explicit Scope(size_t id)
             : m_id{id},
-              m_start{std::chrono::steady_clock::now()}
+              m_watched{watched()}
         {
+            if (m_watched) {
+                m_start = std::chrono::steady_clock::now();
+            }
         }
 
         ~Scope() {
+            if (!m_watched) {
+                return;
+            }
+
             const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - m_start).count();
             FrameProfiler::get().add(m_id, us);
         }
@@ -138,13 +169,17 @@ public:
 
     private:
         size_t m_id{};
+        bool m_watched{};
         std::chrono::steady_clock::time_point m_start{};
     };
 
 private:
     static constexpr double EMA_ALPHA = 0.05;
 
+    static inline std::atomic<bool> s_watched{false};
+
     mutable std::mutex m_mutex{};
+    uint32_t m_watch_frames{};
     std::vector<Entry> m_entries{};
     double m_total_ema_us{};
     double m_total_max_us{};

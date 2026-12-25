@@ -1,4 +1,5 @@
 #include "../lua-api/lib/include/ScriptGcPacer.hpp"
+#include "../lua-api/lib/include/ScriptMemory.hpp"
 #include "mods/vr/QuadViews.hpp"
 #include "mods/vr/QuadViewGaze.hpp"
 #include "mods/vr/HiddenArea.hpp"
@@ -1442,6 +1443,41 @@ int main(int argc, char** argv) {
     }
 
     // Script clean-up: no rest while there is work, then a rest until memory has grown or time has passed.
+    {
+        // Blocks of any size keep what was written into them through growing and shrinking, never overlap, and are used again.
+        ScriptMemory memory{};
+        struct Block { uint8_t* at; size_t size; uint8_t value; };
+        std::vector<Block> blocks{};
+        uint32_t seed = 12345;
+        const auto random = [&](uint32_t below) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % below; };
+        const auto size_of = [&] { return size_t(1 + (random(8) == 0 ? random(5000) : random(300))); };
+        bool intact = true, aligned = true;
+        const auto check = [&](const Block& b, size_t size) { for (size_t i = 0; i < size; ++i) { intact = intact && b.at[i] == b.value; } };
+        for (int step = 0; step < 200000; ++step) {
+            const auto what = random(blocks.size() > 2000 ? 4 : 5);
+            if (blocks.empty() || what >= 3) {
+                const auto size = size_of();
+                Block b{static_cast<uint8_t*>(ScriptMemory::allocate(&memory, nullptr, random(9), size)), size, uint8_t(random(256))};
+                aligned = aligned && b.at != nullptr && reinterpret_cast<uintptr_t>(b.at) % 16 == 0;
+                std::memset(b.at, b.value, size); blocks.push_back(b);
+            } else {
+                auto& b = blocks[random(uint32_t(blocks.size()))];
+                if (what == 0) {
+                    const auto size = size_of(), kept = (std::min)(size, b.size);
+                    b.at = static_cast<uint8_t*>(ScriptMemory::allocate(&memory, b.at, b.size, size)); b.size = size;
+                    check(b, kept); std::memset(b.at, b.value, size);
+                } else {
+                    check(b, b.size); intact = intact && ScriptMemory::allocate(&memory, b.at, b.size, 0) == nullptr;
+                    b = blocks.back(); blocks.pop_back();
+                }
+            }
+        }
+        for (const auto& b : blocks) { check(b, b.size); ScriptMemory::allocate(&memory, b.at, b.size, 0); }
+        const auto chunks = memory.chunks();
+        void* last{};
+        for (int i = 0; i < 100000; ++i) { last = ScriptMemory::allocate(&memory, nullptr, 0, 40); ScriptMemory::allocate(&memory, last, 40, 0); }
+        EXPECT(intact); EXPECT(aligned); EXPECT(memory.chunks() == chunks && chunks > 0 && chunks < 60);
+    }
     {
         ScriptGcPacer pacer{};
         EXPECT(pacer.due(5000) && pacer.due(4000)); pacer.finished(4000);
