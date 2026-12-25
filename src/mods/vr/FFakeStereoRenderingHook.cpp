@@ -26975,6 +26975,13 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor_impl(sdk::FScen
 
     update_init_offsets();
 
+    // A picture taken by a camera in the world, such as a scope's, is no eye's view: only those carry the player's number. Counted among
+    // them it upset the histories of the four views every frame, and the frame warp stayed off for as long as one looked through a scope.
+    if (stalker2_is_ue554_dx12_runtime() && init_options->get_player_index().value_or(0) < 0) {
+        SPDLOG_INFO_ONCE("[QuadViews] Pictures of other cameras are left as the game makes them");
+        return g_hook->m_sceneview_data.constructor_hook.unsafe_call<sdk::FSceneView*>(view, init_options, a3, a4);
+    }
+
     // Days Gone reports a non-engine file version, so the generic UESDK
     // version fallback selects the UE4.20+ tail for this customized UE4.11
     // FSceneViewInitOptions. Validate the source-backed legacy tail against
