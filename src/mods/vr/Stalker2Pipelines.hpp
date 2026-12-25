@@ -26,13 +26,14 @@ public:
     size_t count() const { return m_count; }
     std::optional<PipelineRecipe> find(ID3D12PipelineState* pipeline) {
         if (m_list == 0) { return std::nullopt; }
-        auto at = m_index.find(pipeline);
-        if (at == m_index.end()) { if (!refresh()) { return std::nullopt; } at = m_index.find(pipeline); }
+        // Always from the list as it is now: the engine drops pipelines, and a new one may lie where an old one was.
+        if (!refresh()) { return std::nullopt; }
+        const auto at = m_index.find(pipeline);
         return at != m_index.end() ? entry_recipe(at->second) : std::nullopt;
     }
 
-    static constexpr size_t DEVICE_ADAPTER = 0x10, ADAPTER_PIPELINES = 0x2C8, PIPELINE_OBJECT = 0x20; // The last: FD3D12PipelineState to ID3D12PipelineState
-    static constexpr size_t ENTRY = 0x310, VS = 0x10, MS = 0x20, AS = 0x30, PS = 0x40, GS = 0x50, BLEND = 0x60, SAMPLE_MASK = 0x1A8, RASTER = 0x1AC, DEPTH = 0x1D8, INPUT = 0x210,
+    static constexpr size_t DEVICE_ADAPTER = 0x10, ADAPTER_PIPELINES = 0x2C8, PIPELINE_OBJECT = 0x20, LIST_PLACES = 0x10; // PIPELINE_OBJECT: FD3D12PipelineState to ID3D12PipelineState
+    static constexpr size_t ENTRY = 0x310, ROOT = 0x08, VS = 0x10, MS = 0x20, AS = 0x30, PS = 0x40, GS = 0x50, BLEND = 0x60, SAMPLE_MASK = 0x1A8, RASTER = 0x1AC, DEPTH = 0x1D8, INPUT = 0x210,
         STRIP = 0x220, TOPOLOGY = 0x224, TARGETS = 0x228, DSV = 0x24C, SAMPLE = 0x250, VS_HASH = 0x278, PS_HASH = 0x2B8, EXTENSIONS = 0x2D8, OBJECT = 0x300;
 
 private:
@@ -49,12 +50,21 @@ private:
         if (!before || before->num == 0 || before->num > before->max || before->num > 200000) { return false; }
         std::vector<uint8_t> entries(size_t(before->num) * ENTRY);
         if (!copy(before->data, entries.data(), entries.size())) { return false; }
+        // Which places are in use. A freed one keeps its old pointers, and they may meet another pipeline by now.
+        struct Places { uint32_t few[4]; uintptr_t many; uint32_t num, max; };
+        const auto places = read<Places>(m_list + LIST_PLACES);
+        if (!places || places->num != before->num || places->max < places->num) { return false; }
+        std::vector<uint32_t> used((size_t(places->num) + 31) / 32);
+        if (places->many != 0) { if (!copy(places->many, used.data(), used.size() * 4)) { return false; } }
+        else if (used.size() <= 4) { std::memcpy(used.data(), places->few, used.size() * 4); }
+        else { return false; }
         const auto after = read<Header>(m_list);
         if (!after || after->data != before->data) { return false; } // Moved meanwhile.
         m_entries = std::move(entries);
         m_count = before->num;
         m_index.clear();
         for (size_t i = 0; i < m_count; ++i) {
+            if ((used[i / 32] >> (i % 32) & 1) == 0) { continue; }
             const auto object = read<ID3D12PipelineState*>(field<uintptr_t>(i, OBJECT) + PIPELINE_OBJECT);
             if (object && *object != nullptr) { m_index[*object] = i; }
         }
@@ -73,6 +83,7 @@ private:
         for (const auto other : {MS, AS, GS}) { if (field<uint64_t>(i, other + 8) != 0) { return std::nullopt; } }
         for (size_t e = 0; e < 5; ++e) { if (field<uint64_t>(i, EXTENSIONS + e * 8) != 0) { return std::nullopt; } }
         PipelineRecipe r{};
+        r.root = field<ID3D12RootSignature*>(i, ROOT);
         auto vs = shader(i, VS, VS_HASH);
         if (!vs) { return std::nullopt; }
         r.vs = std::move(*vs);

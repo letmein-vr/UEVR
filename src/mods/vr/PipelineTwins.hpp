@@ -25,6 +25,7 @@
 namespace uevr::quad_views {
 // Everything a graphics pipeline is made of, owned by value.
 struct PipelineRecipe {
+    ID3D12RootSignature* root{}; // Only to compare. Null: not known.
     std::string vs{}, ps{};
     std::vector<D3D12_INPUT_ELEMENT_DESC> input{};
     std::deque<std::string> names{}; // What input[i].SemanticName points at.
@@ -172,6 +173,7 @@ private:
             if (tries > 0) { Sleep(100); }
             std::scoped_lock _{m_source_mutex};
             recipe = m_source(job.pipeline);
+            if (recipe && recipe->root != nullptr && recipe->root != job.root) { recipe.reset(); } // Another pipeline's.
         }
         if (!recipe) { return "no recipe"; }
         std::string error{};
