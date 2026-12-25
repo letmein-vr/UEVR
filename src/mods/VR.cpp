@@ -70,6 +70,7 @@
 #include "vr/KtjLOpenXRFactory.hpp"
 #include "vr/CommandListHooks.hpp"
 #include "vr/DriverThreads.hpp"
+#include "vr/UploadMemory.hpp"
 #include "vr/StallWatch.hpp"
 #include "vr/GameQueue.hpp"
 
@@ -8941,6 +8942,7 @@ void VR::on_frame() {
                     if (name == "right_movement") { uevr::quad_views::g_test_right_movement.store(value != 0); }
                     if (name == "seen_materials") { uevr::quad_views::g_test_seen_materials.store(value != 0); }
                     if (name == "driver_threads") { uevr::quad_views::DriverThreads::g_most.store(int(value)); }
+                    if (name == "keep_upload") { uevr::quad_views::UploadMemory::g_keep.store(value != 0); }
                     if (name == "spread_sky") { uevr::quad_views::g_test_spread_sky.store(value != 0); }
                     if (name == "frame_lock") { uevr::frame_lock::g_wanted = value != 0; }
                     if (name == "speed_test") { uevr::quad_views::SpeedTest::get().request(); }

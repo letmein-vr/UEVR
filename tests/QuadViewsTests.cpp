@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 #include "mods/vr/Stalker2QuadCode.hpp"
+#include "mods/vr/UploadMemoryCode.hpp"
 #include "mods/vr/InnerSkip.hpp"
 #include "mods/vr/SpeedTest.hpp"
 #include "mods/vr/WarpChoice.hpp"
@@ -406,6 +407,33 @@ int main(int argc, char** argv) {
         std::copy(s2::CLIPMAP_LOOKUP.begin(), s2::CLIPMAP_LOOKUP.end(), code.begin() + 300);
         EXPECT(!s2::find_clipmap_lookup(code)); // Two of them: do not guess.
 
+        // How long the game keeps empty upload blocks.
+        {
+            using Upload = uevr::quad_views::UploadMemoryCode;
+            std::vector<uint8_t> text(600, 0x90);
+            const auto call = [&](size_t at, uint32_t frames, size_t target) {
+                text[at] = 0xBA; std::memcpy(&text[at + 1], &frames, 4); text[at + 5] = 0xE8;
+                const auto jump = int32_t(int64_t(target) - int64_t(at + 10)); std::memcpy(&text[at + 6], &jump, 4);
+            };
+            const auto function = [&](size_t at) {
+                std::copy(Upload::CLEAN_UP.begin(), Upload::CLEAN_UP.end(), text.begin() + at);
+                const uint8_t lock[]{0x48, 0x8D, 0x9F, 0xC0, 0, 0, 0}, big[]{0x48, 0x8D, 0x8F, 0xE8, 0, 0, 0};
+                std::copy(std::begin(lock), std::end(lock), text.begin() + at + 22); std::copy(std::begin(big), std::end(big), text.begin() + at + 38);
+            };
+            call(300, 20, 100);
+            EXPECT(!Upload::find(text)); // No such function.
+            function(100);
+            EXPECT(Upload::find(text) == 301);
+            call(400, 21, 100); call(420, 20, 101); // Another number, another function.
+            EXPECT(Upload::find(text) == 301);
+            call(440, 20, 100);
+            EXPECT(!Upload::find(text)); // Two calls: do not guess.
+            call(440, 0, 0); function(500);
+            EXPECT(!Upload::find(text)); // Two functions: the same.
+            EXPECT(Upload::frames_for(8ull << 30, 20) == Upload::KEEP_FRAMES && Upload::frames_for(1ull << 30, Upload::KEEP_FRAMES) == 20);
+            EXPECT(Upload::frames_for(2ull << 30, 20) == 20 && Upload::frames_for(2ull << 30, Upload::KEEP_FRAMES) == Upload::KEEP_FRAMES); // In between: as it is.
+        }
+
         // A view gets a sun mask of its own, and the finished one stays for the view it was made for.
         std::array<void*, 6> clipmap{};
         int masks[2]{};
@@ -692,6 +720,8 @@ int main(int argc, char** argv) {
             const auto lookup = stalker2::find_clipmap_lookup(code);
             std::printf("shadow lookup at %llx\n", lookup ? address(*lookup) : 0ull);
             EXPECT(gates.size() == stalker2::LUMEN_GATES && lookup);
+            const auto upload = uevr::quad_views::UploadMemoryCode::find(code);
+            EXPECT(upload && address(*upload) == 0x140047ab4ull);
             const auto sun_mask = stalker2::find_sun_mask(code);
             EXPECT(sun_mask && address(*sun_mask) == 0x140284cdfull);
             const auto depth = stalker2::find_depth_pass(code), main = stalker2::find_main_pass(code), create = stalker2::find_create_view_buffers(code);

@@ -174,6 +174,7 @@
 #include "QuadViewGaze.hpp"
 #include "EyeGaze.hpp"
 #include "Stalker2QuadCode.hpp"
+#include "UploadMemory.hpp"
 #include "CommandListHooks.hpp"
 #include "Stalker2Pipelines.hpp"
 #include "CpuTimes.hpp"
@@ -7866,6 +7867,8 @@ void install_game_changes() {
 
     namespace s2 = uevr::quad_views::stalker2;
     const auto code = game_code();
+
+    uevr::quad_views::UploadMemory::install(code);
 
     const auto gates = s2::find_lumen_gates(code);
     if (gates.size() == s2::LUMEN_GATES) {
