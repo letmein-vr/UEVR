@@ -9673,6 +9673,14 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             if (g_framework->is_dx12()) {
                 ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
                 if (ImGui::TreeNode("Alternate Frame Warping")) {
+                    m_afw_warp_engine->draw("Warp Engine");
+                    if (m_afw_warp_engine->value() == AFW_WARP_ENGINE_UEVR) {
+                        if (m_afw_edge_depth->value() == AFW_EDGE_DEPTH_OFF || !is_ghosting_fix_enabled()) {
+                            ImGui::TextWrapped("The UEVR warp needs Edge Depth and Ghosting Fix. PureDark is used until both are on.");
+                        } else {
+                            ImGui::TextWrapped("Framewarp Mode, Shading Rate and Clear Before Framewarp only apply to PureDark.");
+                        }
+                    }
                     m_framewarp_mode->draw("Framewarp Mode");
                     if (is_no_dlss()) {
                         ImGui::TextWrapped("No DLSS instance detected, are you sure you have turned on DLSS in-game?");

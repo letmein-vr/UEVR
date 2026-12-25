@@ -48,6 +48,9 @@ call :CompileShader afw_object_motion cs SpreadTiles
 call :CompileShader afw_object_motion cs FixMotion
 call :CompileShader afw_object_motion cs HistoryMotion
 call :CompileShader afw_history_tiles cs HistoryTiles
+call :CompileShader afw_warp cs Clear
+call :CompileShader afw_warp cs Seed
+call :CompileShader afw_warp cs Warp
 
 if %error% == 0 (
     echo Shaders compiled ok

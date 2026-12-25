@@ -73,6 +73,11 @@ public:
     vrmod::AFWObjectMotion& get_afw_object_motion() { return m_d3d12.m_afw_object_motion; }
     int32_t get_afw_edge_depth() const { return m_afw_edge_depth->value(); }
 
+    enum AFWWarpEngine : int32_t {
+        AFW_WARP_ENGINE_PUREDARK = 0,
+        AFW_WARP_ENGINE_UEVR = 1,
+    };
+
     enum AFWEdgeDepthMode : int32_t {
         AFW_EDGE_DEPTH_OFF = 0,
         AFW_EDGE_DEPTH_ON = 1,
@@ -1650,6 +1655,13 @@ private:
         },
         (int)AFW_EDGE_DEPTH_ON)
     };
+    const ModCombo::Ptr m_afw_warp_engine{ModCombo::create(generate_name("AFW_WarpEngine"),
+        {
+            "PureDark",
+            "UEVR (test)"
+        },
+        (int)AFW_WARP_ENGINE_PUREDARK)
+    };
     const ModToggle::Ptr m_enable_sharpening{ModToggle::create(generate_name("AFW_EnableSharpening"), false)};
     const ModSlider::Ptr m_sharpness{ModSlider::create(generate_name("AFW_Sharpness"), 0.0f, 1.0f, 0.6f)};
     const ModToggle::Ptr m_framewarp_debug{ModToggle::create(generate_name("AFW_FramewarpDebug"), false)};
@@ -2214,6 +2226,7 @@ public:
             *m_ultra_responsive,
             *m_fix_moving_object_brightness_flickering,
             *m_afw_edge_depth,
+            *m_afw_warp_engine,
             *m_enable_sharpening,
             *m_sharpness,
             *m_framewarp_shading_rate

@@ -33,6 +33,7 @@
 #include "AFWEdgeDepth.hpp"
 #include "AFWObjectMotion.hpp"
 #include "AFWRecorder.hpp"
+#include "AFWWarp.hpp"
 
 class VR;
 namespace uevr::dispatch_movie { struct Frame; }
@@ -47,6 +48,8 @@ public:
     EyeFrameBuffers m_eyeFrameBuffers;
     AFWEdgeDepth m_afw_edge_depth{};
     AFWObjectMotion m_afw_object_motion{};
+    AFWWarp m_afw_warp{};
+    bool m_last_warp_by_uevr{};
     AFWRecorder m_afw_recorder{};
 
 public:

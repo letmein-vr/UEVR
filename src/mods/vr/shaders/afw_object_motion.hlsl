@@ -228,7 +228,7 @@ void add(inout Rigid r, float3 position, float3 motion, float weight)
     r.weight += weight;
 }
 
-void solve(Rigid r, out float3 moved, out float3 turn)
+void solve(Rigid r, float apart, out float3 moved, out float3 turn)
 {
     const float3 position = r.position / r.weight;
     const float3 motion = r.motion / r.weight;
@@ -236,8 +236,8 @@ void solve(Rigid r, out float3 moved, out float3 turn)
     const float3 square = r.square / r.weight - position * position;
     const float3 mixed = r.mixed / r.weight - position.xxy * position.yzz;
 
-    // Places less than about a centimetre apart say nothing about a turn.
-    const float3 diagonal = square.yxx + square.zzy + 0.01 * 0.01;
+    // Places closer together than that say nothing about a turn.
+    const float3 diagonal = square.yxx + square.zzy + apart * apart;
     const float3 row0 = float3(diagonal.x, -mixed.x, -mixed.y);
     const float3 row1 = float3(-mixed.x, diagonal.y, -mixed.z);
     const float3 row2 = float3(-mixed.y, -mixed.z, diagonal.z);
@@ -322,14 +322,14 @@ void SpreadTiles(uint3 id : SV_DispatchThreadID)
     float3 moved = 0.0;
     float3 turn = 0.0;
     if (spread.weight > 0.0)
-        solve(spread, moved, turn);
+        solve(spread, 0.01, moved, turn);
     g_out0[id.xy] = float4(moved, spread.weight > 0.0 ? 1.0 : 0.0);
     g_out2[id.xy] = float4(turn, 0.0);
 
     moved = 0.0;
     turn = 0.0;
     if (hits >= ENCLOSED)
-        solve(around, moved, turn);
+        solve(around, 0.01, moved, turn);
     g_out1[id.xy] = float4(moved, hits >= ENCLOSED ? 1.0 : 0.0);
     g_out3[id.xy] = float4(turn, 0.0);
 }
@@ -467,7 +467,8 @@ void HistoryMotion(uint3 id : SV_DispatchThreadID)
 
     float3 moved;
     float3 turn;
-    solve(motion, moved, turn);
+    // The tiles are only millimetres apart on a weapon close to the eye.
+    solve(motion, 0.002, moved, turn);
     g_out0[id.xy] = float4(moved, 1.0);
     g_out1[id.xy] = float4(turn, 0.0);
 }

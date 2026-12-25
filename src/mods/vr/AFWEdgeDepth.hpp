@@ -471,13 +471,56 @@ public:
         return true;
     }
 
+    // The last picture the game drew of the eye it does not draw in this frame, for AFWWarp. False = there is none from
+    // the frame before. eye = the drawn one; evaluate must have run for this frame.
+    struct History {
+        const TextureDesc* color{};
+        const TextureDesc* depth{};
+        const TextureDesc* motion_vectors{};
+        glm::mat4 drawn_to_last{}; // clip space of the drawn eye -> clip space of that picture
+        glm::mat4 last_to_prev{};  // -> the frame its motion vectors point to, stored by rows
+        float mv_to_px[2]{};
+    };
+
+    bool find_history(uint32_t eye, History& out) const {
+        if (!m_history_valid || eye > 1) {
+            return false;
+        }
+
+        const auto other = 1 - eye;
+        out.color = &m_color[other];
+        out.depth = &m_depth[other];
+        out.motion_vectors = &m_mv[other];
+        out.drawn_to_last = m_clip_to_other;
+        out.last_to_prev = m_to_prev_clip[other];
+        out.mv_to_px[0] = m_mv_to_px[0];
+        out.mv_to_px[1] = m_mv_to_px[1];
+        return true;
+    }
+
+    static constexpr float EYE_DISTANCE = 0.064f;
+
+    static DXGI_FORMAT color_srv_format(DXGI_FORMAT format) {
+        switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:
+            return format;
+        }
+    }
+
 private:
     static constexpr uint32_t CONSTANTS_SIZE = 512;
     static constexpr uint32_t NUM_SRVS = 12;
     static constexpr uint32_t NUM_DESCRIPTORS = NUM_SRVS + 2;
     static constexpr uint32_t TILE = 32;      // as in the shaders
     static constexpr uint32_t NUM_SLOTS = 64; // four per frame, more than the frames that can be in flight
-    static constexpr float EYE_DISTANCE = 0.064f;
 
     bool setup(ID3D12Device* device);
 
@@ -517,21 +560,6 @@ private:
             return DXGI_FORMAT_R16_UNORM;
         default:
             return DXGI_FORMAT_UNKNOWN;
-        }
-    }
-
-    static DXGI_FORMAT color_srv_format(DXGI_FORMAT format) {
-        switch (format) {
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-            return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-            return DXGI_FORMAT_B8G8R8A8_UNORM;
-        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-            return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-            return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        default:
-            return format;
         }
     }
 

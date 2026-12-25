@@ -44,6 +44,9 @@
 #include "shaders/Compiled/afw_object_motion_FixMotion.inc"
 #include "shaders/Compiled/afw_object_motion_HistoryMotion.inc"
 #include "shaders/Compiled/afw_history_tiles_HistoryTiles.inc"
+#include "shaders/Compiled/afw_warp_Clear.inc"
+#include "shaders/Compiled/afw_warp_Seed.inc"
+#include "shaders/Compiled/afw_warp_Warp.inc"
 
 #include "d3d12/DirectXTK.hpp"
 
@@ -241,6 +244,97 @@ bool vrmod::AFWEdgeDepth::setup(ID3D12Device* device) {
 
     m_arrivals_pso->SetName(L"AFW Arrivals");
     return true;
+}
+
+bool vrmod::AFWWarp::setup(ID3D12Device* device) {
+    if (device == nullptr) {
+        return false;
+    }
+
+    std::array<D3D12_DESCRIPTOR_RANGE, 2> ranges{};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = NUM_SRVS;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = NUM_UAVS;
+    ranges[1].OffsetInDescriptorsFromTableStart = NUM_SRVS;
+
+    std::array<D3D12_ROOT_PARAMETER, 2> parameters{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[0].DescriptorTable.NumDescriptorRanges = (UINT)ranges.size();
+    parameters[0].DescriptorTable.pDescriptorRanges = ranges.data();
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+
+    std::array<D3D12_STATIC_SAMPLER_DESC, 2> samplers{};
+    for (UINT i = 0; i < samplers.size(); ++i) {
+        samplers[i].Filter = i == 0 ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_POINT;
+        samplers[i].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[i].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[i].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[i].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
+        samplers[i].ShaderRegister = i;
+    }
+
+    D3D12_ROOT_SIGNATURE_DESC root_desc{};
+    root_desc.NumParameters = (UINT)parameters.size();
+    root_desc.pParameters = parameters.data();
+    root_desc.NumStaticSamplers = (UINT)samplers.size();
+    root_desc.pStaticSamplers = samplers.data();
+
+    d3d12::ComPtr<ID3DBlob> blob{};
+    d3d12::ComPtr<ID3DBlob> error{};
+    if (FAILED(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&m_root_signature))))
+    {
+        spdlog::error("[AFW] UEVR warp: failed to create the root signature");
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = NUM_SLOTS * NUM_DESCRIPTORS;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_heap)))) {
+        spdlog::error("[AFW] UEVR warp: failed to create the descriptor heap");
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES upload_heap{};
+    upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = (UINT64)NUM_SLOTS * CONSTANTS_SIZE;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_RANGE no_read{};
+    if (FAILED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_constants))) ||
+        FAILED(m_constants->Map(0, &no_read, (void**)&m_constants_data)))
+    {
+        spdlog::error("[AFW] UEVR warp: failed to create the constant buffer");
+        return false;
+    }
+
+    m_descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    const auto create = [&](const D3D12_SHADER_BYTECODE& shader, d3d12::ComPtr<ID3D12PipelineState>& pso, const wchar_t* name) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
+        pso_desc.pRootSignature = m_root_signature.Get();
+        pso_desc.CS = shader;
+        if (FAILED(device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&pso)))) {
+            spdlog::error("[AFW] UEVR warp: failed to create a pipeline state");
+            return false;
+        }
+
+        pso->SetName(name);
+        return true;
+    };
+    return create({afw_warp_Clear, sizeof(afw_warp_Clear)}, m_clear_pso, L"AFW Warp Clear") &&
+           create({afw_warp_Seed, sizeof(afw_warp_Seed)}, m_seed_pso, L"AFW Warp Seed") &&
+           create({afw_warp_Warp, sizeof(afw_warp_Warp)}, m_warp_pso, L"AFW Warp");
 }
 
 constexpr auto ENGINE_SRC_DEPTH = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -5251,6 +5345,52 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 s_CurrentEyeFrameBuffer.depth, s_CurrentEyeFrameBuffer.motionVectors);
         }
 
+        glm::dmat4 warped_to_rendered{1.0};
+        glm::dmat4 world_to_warped{1.0};
+        if (edge_depth_active) {
+            const auto& camera = vr->cameraData[nEye];
+            const glm::dmat4 rendered_view_to_clip{camera.srcViewToClipMatrix};
+            const glm::dmat4 warped_view_to_clip{camera.destViewToClipMatrix};
+            warped_to_rendered = rendered_view_to_clip * glm::inverse(glm::dmat4{camera.srcViewToWorldMatrix}) *
+                glm::dmat4{camera.destViewToWorldMatrix} * glm::inverse(warped_view_to_clip);
+            world_to_warped = warped_view_to_clip * glm::inverse(glm::dmat4{camera.destViewToWorldMatrix});
+        }
+        const float warp_near_plane = vr->cameraData[nEye].srcViewToClipMatrix[3][2];
+        const float warp_focal_length =
+            vr->cameraData[nEye].srcViewToClipMatrix[0][0] * 0.5f * (float)eyeFrameBuffer.color.pTexture->GetDesc().Width;
+        const auto find_history_motion = [&](AFWObjectMotion::HistoryMotion& out) {
+            const auto& other_eye_camera = vr->cameraData[nEyeOther];
+            return vr->is_ghosting_fix_enabled() && vr->is_fix_object_motion_vector() &&
+                m_afw_object_motion.find_history_motion(vr->d3d12Renderer, cmdList, nEye, other_eye_camera.srcViewToWorldMatrix,
+                    other_eye_camera.srcViewToClipMatrix, out);
+        };
+
+        bool warped_by_uevr = false;
+        if (edge_depth_active && vr->is_ghosting_fix_enabled() && vr->m_afw_warp_engine->value() == VR::AFW_WARP_ENGINE_UEVR) {
+            AFWObjectMotion::HistoryMotion history_motion{};
+            const bool has_history_motion = find_history_motion(history_motion);
+
+            AFWWarp::Input input{};
+            input.drawn = &s_CurrentEyeFrameBuffer;
+            input.made = &otherEyeFrameBuffer;
+            input.made_to_drawn = warped_to_rendered;
+            input.near_plane = warp_near_plane;
+            input.focal_length = warp_focal_length;
+            input.ignore_motion_threshold = vr->m_ignore_motion_threshold->value();
+            input.history_motion = has_history_motion ? &history_motion : nullptr;
+            input.space_to_made = glm::mat4{world_to_warped * history_motion.space_to_world};
+            input.debug = vr->m_framewarp_debug->value();
+            warped_by_uevr = m_afw_warp.evaluate(vr->d3d12Renderer, cmdList, nEye, m_afw_edge_depth, input);
+        }
+
+        // The plugin keeps the last picture it was given. After frames it did not get, that one is too old to use.
+        const bool plugin_history_stale = m_last_warp_by_uevr;
+        m_last_warp_by_uevr = warped_by_uevr;
+
+        if (warped_by_uevr) {
+            record(otherEyeFrameBuffer.color, AFWRecorder::WARPED);
+            m_afw_recorder.set_repaired();
+        } else {
         params.InCmdList = cmdList;
         params.InEyeFrameBuffer = &s_CurrentEyeFrameBuffer;
         params.InUIColorAlpha = NULL;
@@ -5259,6 +5399,9 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         params.InMotionScale[0] = vr->mvScale[0];
         params.InMotionScale[1] = vr->mvScale[1];
         params.Mode = (FrameWarpMode)vr->m_framewarp_mode->value();
+        if (plugin_history_stale && params.Mode == CombinedWarping) {
+            params.Mode = AlternateEyeWarping;
+        }
         params.EyeIndex = nEye;
         params.ClearBeforeWarping = vr->m_clear_before_framewarp->value();
         params.CameraData = &vr->cameraData[nEye];
@@ -5274,27 +5417,16 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         if (edge_depth_active && !params.Debug && params.Mode == CombinedWarping &&
             params.ShadingRate == ShadingRate::ShadingRate_1X1)
         {
-            const auto& camera = vr->cameraData[nEye];
-            const glm::dmat4 rendered_view_to_clip{camera.srcViewToClipMatrix};
-            const glm::dmat4 warped_view_to_clip{camera.destViewToClipMatrix};
-            const glm::mat4 warped_to_rendered{rendered_view_to_clip * glm::inverse(glm::dmat4{camera.srcViewToWorldMatrix}) *
-                glm::dmat4{camera.destViewToWorldMatrix} * glm::inverse(warped_view_to_clip)};
-
-            const auto& other_eye_camera = vr->cameraData[nEye == EyeLeft ? EyeRight : EyeLeft];
             AFWObjectMotion::HistoryMotion history_motion{};
-            const bool has_history_motion = vr->is_ghosting_fix_enabled() && vr->is_fix_object_motion_vector() &&
-                m_afw_object_motion.find_history_motion(vr->d3d12Renderer, cmdList, nEye, other_eye_camera.srcViewToWorldMatrix,
-                    other_eye_camera.srcViewToClipMatrix, history_motion);
-            const glm::mat4 space_to_warped{warped_view_to_clip * glm::inverse(glm::dmat4{camera.destViewToWorldMatrix}) * history_motion.space_to_world};
-
-            const bool repaired = m_afw_edge_depth.fill_gaps(vr->d3d12Renderer, cmdList, nEye, s_CurrentEyeFrameBuffer, otherEyeFrameBuffer, warped_to_rendered,
-                camera.srcViewToClipMatrix[3][2],
-                camera.srcViewToClipMatrix[0][0] * 0.5f * (float)eyeFrameBuffer.color.pTexture->GetDesc().Width,
-                has_history_motion ? &history_motion : nullptr, space_to_warped);
+            const bool has_history_motion = find_history_motion(history_motion);
+            const bool repaired = m_afw_edge_depth.fill_gaps(vr->d3d12Renderer, cmdList, nEye, s_CurrentEyeFrameBuffer, otherEyeFrameBuffer,
+                glm::mat4{warped_to_rendered}, warp_near_plane, warp_focal_length, has_history_motion ? &history_motion : nullptr,
+                glm::mat4{world_to_warped * history_motion.space_to_world});
             if (repaired) {
                 m_afw_recorder.set_repaired();
             }
         }
+        } // !warped_by_uevr
         record(otherEyeFrameBuffer.color, AFWRecorder::REPAIRED);
     }
 
