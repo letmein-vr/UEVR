@@ -18,7 +18,11 @@
 namespace uevr::quad_views {
 class CommandListHooks {
 public:
-    static CommandListHooks& get() { static auto& instance = *new CommandListHooks{}; return instance; /* Never destroyed: its threads are gone by then. */ }
+    // Never destroyed: its threads are gone by then. Asked several times for each draw, hence without the check a local static has.
+    static __forceinline CommandListHooks& get() {
+        auto* const made = s_made.load(std::memory_order_acquire);
+        return made != nullptr ? *made : make();
+    }
     ViewDrawCounters& counters() { return m_counters; }
     PairedDraws& paired() { return m_paired; }
     PipelineTwins& twins() { return m_twins; }
@@ -86,6 +90,12 @@ public:
     }
 
 private:
+    static __declspec(noinline) CommandListHooks& make() {
+        static auto* const instance = new CommandListHooks{};
+        s_made.store(instance, std::memory_order_release);
+        return *instance;
+    }
+    static inline std::atomic<CommandListHooks*> s_made{};
     enum Call : size_t { RESET, DRAW, DRAW_INDEXED, VIEWPORTS, SCISSORS, ROOT, CONSTANTS, TARGETS, PIPELINE, CLOSE, DISPATCH, INDIRECT, MESH, COUNT };
     static constexpr std::array<size_t, COUNT> SLOTS{10, 12, 13, 21, 22, 30, 38, 46, 25, 9, 14, 59, 79};
     struct Hook { void** table{}; std::array<void*, COUNT> original{}; };

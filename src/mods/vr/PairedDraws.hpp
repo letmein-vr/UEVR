@@ -70,16 +70,17 @@ public:
         return group.camera;
     }
     // Those of them that took one call for every two views.
-    uint64_t take_instanced() { return m_instanced.exchange(0, std::memory_order_relaxed); }
-    uint64_t take_paired() { return m_paired.exchange(0, std::memory_order_relaxed); }
+    uint64_t take_instanced() { return take(INSTANCED); }
+    uint64_t take_paired() { return take(PAIRED); }
     // Draws of a paired pass that could not be repeated: these are missing from the other views. Should stay 0.
-    uint64_t take_masked() { return m_masked.exchange(0, std::memory_order_relaxed); }
-    uint64_t take_skipped() { return m_skipped.exchange(0, std::memory_order_relaxed); }
-    uint64_t take_missed() { return m_missed.exchange(0, std::memory_order_relaxed); }
+    uint64_t take_masked() { return take(MASKED); }
+    uint64_t take_skipped() { return take(SKIPPED); }
+    uint64_t take_missed() { return take(MISSED); }
 
     // Everything below runs on whichever thread records `list`.
     static constexpr size_t RECTS_AT_ONCE = 16;
     static constexpr UINT TWO = 16; // TWO + n: views n and n + 1 at once, with the two-view pipeline.
+    enum Counted : size_t { PAIRED, INSTANCED, MISSED, MASKED, SKIPPED, COUNTED };
     struct State {
         ID3D12PipelineState *pipeline{}, *bound{}; // The engine's, and what is really set: they differ only in TWO.
         ID3D12RootSignature* root{};
@@ -92,9 +93,17 @@ public:
         D3D12_CPU_DESCRIPTOR_HANDLE depth_target{};
         D3D12_GPU_VIRTUAL_ADDRESS masked{}; // The group whose hidden area this list has filled.
         UINT setup{}; // Which of the group's views the list is set up for now, or TWO + n.
+        // Counted per list, which one thread writes at a time. One count for all threads costs more than the rest of a draw's work here.
+        std::array<uint64_t, COUNTED> counts{};
     };
 
-    void on_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline) { if (auto* s = find(list)) { *s = {pipeline, pipeline}; } }
+    void on_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline) {
+        if (auto* s = find(list)) {
+            State fresh{pipeline, pipeline};
+            fresh.counts = s->counts;
+            *s = fresh;
+        }
+    }
     // The pipeline to set instead of `pipeline`.
     ID3D12PipelineState* on_pipeline(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline) {
         auto* s = find(list);
@@ -149,7 +158,7 @@ public:
         if (s->slots == 0) { to_first(list, calls, *s); draw(); return; }
         const bool this_pass = s->depth && s->targets >= s->group.min_targets && s->targets <= s->group.max_targets;
         if (!this_pass || !s->has_viewport || !s->has_scissor || !same_place(s->viewport, s->group.rects[0])) {
-            if (this_pass) { m_missed.fetch_add(1, std::memory_order_relaxed); }
+            if (this_pass) { count(*s, MISSED); }
             to_first(list, calls, *s);
             draw();
             return;
@@ -164,11 +173,11 @@ public:
                 for (size_t i = 0; i < rects.size(); i += RECTS_AT_ONCE) {
                     list->ClearDepthStencilView(s->depth_target, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, UINT((std::min)(RECTS_AT_ONCE, rects.size() - i)), rects.data() + i);
                 }
-                m_masked.fetch_add(1, std::memory_order_relaxed);
+                count(*s, MASKED);
             }
         }
         const bool skip = s->group.count == 4 && s->group.by_size && (outer_only || skip_inner.load(std::memory_order_relaxed));
-        if (skip) { m_skipped.fetch_add(1, std::memory_order_relaxed); }
+        if (skip) { count(*s, SKIPPED); }
         if (auto* const twin = twin_of(*s, true)) {
             // Whichever views are set up go first, so a run of draws changes over once less per draw.
             const UINT first = s->setup == TWO + 2 ? 2 : 0;
@@ -177,8 +186,8 @@ public:
                 to_two(list, calls, *s, (first + i) % s->group.count, twin);
                 draw();
             }
-            m_paired.fetch_add(1, std::memory_order_relaxed);
-            m_instanced.fetch_add(1, std::memory_order_relaxed);
+            count(*s, PAIRED);
+            count(*s, INSTANCED);
             return;
         }
         if (s->setup >= TWO || (skip && s->setup > 1)) { to_first(list, calls, *s); }
@@ -189,11 +198,21 @@ public:
         } else {
             for (UINT i = 1; i < s->group.count; ++i) { to_view(list, calls, *s, (s->setup + 1) % s->group.count); draw(); }
         }
-        m_paired.fetch_add(1, std::memory_order_relaxed);
+        count(*s, PAIRED);
     }
 
 private:
-    struct Slot { std::atomic<ID3D12GraphicsCommandList*> list{}; State state{}; };
+    struct alignas(64) Slot { std::atomic<ID3D12GraphicsCommandList*> list{}; State state{}; }; // No two lists in one cache line.
+
+    static void count(State& s, Counted what) {
+        std::atomic_ref n{s.counts[what]};
+        n.store(n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    uint64_t take(Counted what) { // Since the last time.
+        uint64_t all{};
+        for (auto& slot : m_lists) { all += std::atomic_ref{slot.state.counts[what]}.load(std::memory_order_relaxed); }
+        return all - m_taken[what].exchange(all, std::memory_order_relaxed);
+    }
 
     bool lookup(D3D12_GPU_VIRTUAL_ADDRESS address, ViewGroup& out) const {
         const uint64_t offset = address - m_base;
@@ -273,7 +292,7 @@ private:
     D3D12_GPU_VIRTUAL_ADDRESS m_base{};
     uint8_t* m_bytes{};
     PipelineTwins* m_twins{};
-    std::atomic<uint64_t> m_paired{}, m_instanced{}, m_missed{}, m_masked{}, m_skipped{};
+    std::array<std::atomic<uint64_t>, COUNTED> m_taken{};
     uint32_t m_next{};
     std::array<ViewGroup, MARKS> m_groups{};
     std::array<Slot, 509> m_lists{};
