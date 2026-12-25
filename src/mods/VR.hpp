@@ -20,6 +20,10 @@
 
 #include <sdk/Math.hpp>
 
+#include "vr/DlssPreset.hpp"
+#include "vr/SpeedTest.hpp"
+#include "vr/WarpChoice.hpp"
+#include "vr/HeldController.hpp"
 #include "vr/runtimes/OpenVR.hpp"
 #include "vr/runtimes/OpenXR.hpp"
 
@@ -666,6 +670,7 @@ public:
     bool should_force_native_stereo_fix_same_pass() const;
 
     SynchronizeStage get_synchronize_stage() {
+        if (const auto test = uevr::quad_views::SpeedTest::get().now().sync; test >= 0) { return SynchronizeStage(test); }
         return (SynchronizeStage) m_sync_mode->value();
     }
 
@@ -811,6 +816,52 @@ public:
 
     bool is_stalker2_debug_swap_eye_rects_enabled() const {
         return m_stalker2_debug_swap_eye_rects->value();
+    }
+
+    bool is_shared_eyes_requested() const {
+        return m_shared_eyes->value();
+    }
+
+    bool is_quad_views_requested() const {
+        return m_quad_views->value();
+    }
+
+    // Width and height of each of the four views, in percent of a whole eye.
+    uint32_t get_quad_wide_size() const {
+        if (const auto test = uevr::quad_views::SpeedTest::get().now().wide; test > 0) { return (std::min)((uint32_t)test, (uint32_t)std::clamp(std::lround(m_quad_wide_size->value()), 25l, 50l)); }
+        return (uint32_t)std::clamp(std::lround(m_quad_wide_size->value()), 25l, 50l);
+    }
+
+    bool is_steady_camera_enabled() const;
+
+    int get_quad_frame_warp() const { return !m_quad_frame_warp->value() ? 0 : m_quad_warp_automatic->value() ? 3 : m_quad_both_centres->value() ? 1 : 2; }
+
+    bool is_edge_ray_reconstruction() const {
+        const int test = uevr::quad_views::g_test_edge_rr.load();
+        return test >= 0 ? test != 0 : m_quad_edge_rr->value();
+    }
+
+    uint32_t get_quad_outer_level() const {
+        const int test = uevr::quad_views::g_test_outer_level.load();
+        return uint32_t(test >= 0 ? test : (std::max)(0, m_quad_outer_level->value()));
+    }
+
+    uevr::quad_views::FastDlss get_fast_dlss() const {
+        using enum uevr::quad_views::FastDlss;
+        return m_quad_fast_dlss_all->value() || uevr::quad_views::SpeedTest::get().now().fast_dlss ? EVERYWHERE : m_quad_fast_dlss->value() ? SURROUNDINGS : NOWHERE;
+    }
+
+    // The visible circle in percent of the picture's farthest side, or 0: draw everything.
+    float get_lens_mask_size() const {
+        return m_lens_mask->value() ? std::clamp(m_lens_mask_size->value(), 80.0f, 140.0f) : 0.0f;
+    }
+
+    uint32_t get_quad_view_size() const {
+        if (const auto test = uevr::quad_views::SpeedTest::get().now().size; test > 0) { return (std::min)((uint32_t)test, (uint32_t)std::clamp(std::lround(m_quad_view_size->value()), 35l, 50l)); }
+        return (uint32_t)std::clamp(std::lround(m_quad_view_size->value()), 35l, 50l);
+    }
+    bool is_counting_view_draws() const {
+        return m_count_view_draws->value();
     }
 
     bool is_stalker2_native_stereo_primary_right_eye_enabled() const {
@@ -1354,6 +1405,7 @@ private:
     vr::VRInputValueHandle_t m_right_joystick{};
 
     std::chrono::steady_clock::time_point m_last_controller_update{};
+    std::array<uevr::held_controller::Held, 2> m_held_controllers{};
     std::atomic<std::chrono::steady_clock::time_point> m_last_xinput_update{};
     std::atomic<std::chrono::steady_clock::time_point> m_last_xinput_spoof_sent{};
     std::chrono::steady_clock::time_point m_last_xinput_l3_r3_menu_open{};
@@ -1792,6 +1844,23 @@ private:
     // Stalker 2, plain Native Stereo (Native Fix off): construct the right-eye view as eSSP_PRIMARY so the
     // renderer does not take its SECONDARY-view sharing paths (black distortion, missing sun/GI, reflection artifacts).
     const ModToggle::Ptr m_stalker2_native_stereo_primary_right_eye{ ModToggle::create(generate_name("Stalker2NativeStereoPrimaryRightEye"), true) };
+    // Eye-tracked quad views (QuadViews.hpp). Refuses to start until everything it needs is ready.
+    const ModToggle::Ptr m_steady_camera{ ModToggle::create(generate_name("SteadyCamera"), true) }; // SteadyCamera.hpp
+    const ModToggle::Ptr m_shared_eyes{ ModToggle::create(generate_name("SharedEyes"), false) };
+    const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("QuadViews"), false) };
+    const ModSlider::Ptr m_quad_view_size{ ModSlider::create(generate_name("QuadViewSize"), 35.0f, 50.0f, 42.0f) };
+    const ModToggle::Ptr m_quad_frame_warp{ ModToggle::create(generate_name("QuadFrameWarp"), false) };
+    const ModToggle::Ptr m_quad_warp_automatic{ ModToggle::create(generate_name("QuadWarpAutomatic"), true) }; // WarpChoice.hpp
+    const ModToggle::Ptr m_quad_both_centres{ ModToggle::create(generate_name("QuadDrawBothSharp"), false) };
+    const ModCombo::Ptr m_quad_outer_level{ ModCombo::create(generate_name("QuadOuterDLSS"), {"Same as the Game", "Quality", "Balanced", "Performance", "Ultra Performance"}) };
+    const ModToggle::Ptr m_quad_fast_dlss{ ModToggle::create(generate_name("QuadFastDLSS"), true) };
+    const ModToggle::Ptr m_quad_edge_rr{ ModToggle::create(generate_name("QuadEdgeRayReconstruction"), false) };
+    const ModToggle::Ptr m_quad_fast_dlss_all{ ModToggle::create(generate_name("QuadFastDLSSAll"), false) };
+    const ModToggle::Ptr m_lens_mask{ ModToggle::create(generate_name("LensMask"), true) };
+    const ModSlider::Ptr m_lens_mask_size{ ModSlider::create(generate_name("LensMaskSize"), 80.0f, 140.0f, 107.0f) };
+    const ModSlider::Ptr m_quad_wide_size{ ModSlider::create(generate_name("QuadWideSize"), 25.0f, 50.0f, 35.0f) };
+    // Logs how many draws go into each viewport (ViewDrawCounters.hpp).
+    const ModToggle::Ptr m_count_view_draws{ ModToggle::create(generate_name("CountViewDraws"), false) };
     // DIAGNOSTIC (strip later): swap the eyes' x positions in the double-wide target (eyes appear swapped in the HMD).
     const ModToggle::Ptr m_stalker2_debug_swap_eye_rects{ ModToggle::create(generate_name("Stalker2DebugSwapEyeRects"), false) };
     const ModToggle::Ptr m_native_stereo_fix_texture_array_submit{ ModToggle::create(generate_name("NativeStereoFixTextureArraySubmit"), false) };
@@ -2125,6 +2194,21 @@ public:
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,
             *m_stalker2_native_stereo_primary_right_eye,
+            *m_shared_eyes,
+            *m_quad_views,
+            *m_quad_view_size,
+            *m_quad_wide_size,
+            *m_quad_frame_warp,
+            *m_quad_warp_automatic,
+            *m_quad_both_centres,
+            *m_quad_outer_level,
+            *m_quad_edge_rr,
+            *m_steady_camera,
+            *m_quad_fast_dlss,
+            *m_quad_fast_dlss_all,
+            *m_lens_mask,
+            *m_lens_mask_size,
+            *m_count_view_draws,
             *m_stalker2_debug_swap_eye_rects,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,

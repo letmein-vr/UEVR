@@ -3286,6 +3286,24 @@ void UObjectHook::on_post_calculate_stereo_view_offset(void* stereo_device, cons
     VR::get()->set_aim_allowed(!any_adjusting);
 }
 
+// As USceneComponent::set_world_location, without going through float.
+static void place_exactly(sdk::USceneComponent* comp, const glm::dvec3& location) {
+    static const auto fn = sdk::USceneComponent::static_class()->find_function(L"K2_SetWorldLocation");
+    static const auto hit = sdk::find_uobject<sdk::UScriptStruct>(L"ScriptStruct /Script/Engine.HitResult");
+    static const auto vector = sdk::ScriptVector::static_struct();
+
+    if (fn == nullptr || hit == nullptr || vector == nullptr || vector->get_struct_size() != sizeof(glm::dvec3)) {
+        comp->set_world_location(glm::vec3{location}, false, false);
+        return;
+    }
+
+    // FVector, bool sweep, FHitResult, bool teleport; both off.
+    static thread_local std::vector<uint8_t> params{};
+    params.assign(sizeof(glm::dvec3) + 8 + size_t(hit->get_struct_size()) + 8, 0);
+    std::memcpy(params.data(), &location, sizeof(location));
+    comp->process_event(fn, params.data());
+}
+
 void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float world_to_meters, Vector3f* view_location, bool is_double) {
     if (m_uobject_hook_disabled) {
         return;
@@ -3325,12 +3343,14 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
     const auto view_quat_inverse_flat = utility::math::flatten(view_quat_inverse);
     const auto offset1 = quat_converter * (glm::normalize(view_quat_inverse_flat) * (pos * adjusted_world_to_meters));
 
-    glm::vec3 final_position{};
+    // World places stay in double: kilometres from a big map's origin a float knows them to half a millimetre only, and
+    // what the hand holds close to the eye then visibly jumps from step to step.
+    glm::dvec3 final_position{};
 
     if (is_double) {
-        final_position = glm::vec3{*view_d} - offset1;
+        final_position = *view_d - glm::dvec3{offset1};
     } else {
-        final_position = *view_location - offset1;
+        final_position = glm::dvec3{*view_location - offset1};
     }
 
     auto comps = decltype(m_motion_controller_attached_components){};
@@ -3444,8 +3464,8 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
     right_hand_position = quat_converter * (glm::normalize(view_quat_inverse_flat) * (right_hand_position * adjusted_world_to_meters));
     left_hand_position = quat_converter * (glm::normalize(view_quat_inverse_flat) * (left_hand_position * adjusted_world_to_meters));
 
-    right_hand_position = final_position - right_hand_position;
-    left_hand_position = final_position - left_hand_position;
+    const auto right_hand_world = final_position - glm::dvec3{right_hand_position};
+    const auto left_hand_world = final_position - glm::dvec3{left_hand_position};
 
     right_hand_rotation = rotation_offset * right_hand_rotation;
     right_hand_rotation = (glm::normalize(view_quat_inverse_flat) * right_hand_rotation);
@@ -3464,8 +3484,8 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
 
     update_motion_controller_components(
         final_position, head_euler,
-        left_hand_position, left_hand_euler, 
-        right_hand_position, right_hand_euler);
+        left_hand_world, left_hand_euler, 
+        right_hand_world, right_hand_euler);
 
     const auto is_live_tracked_object = [this](sdk::UObjectBase* object) {
         return object != nullptr &&
@@ -3478,7 +3498,7 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
 
     // Update overlapped components and overlap actor transform
     if (is_live_tracked_object(m_overlap_detection_actor)) {
-        m_overlap_detection_actor->set_actor_location(right_hand_position, false, false);
+        m_overlap_detection_actor->set_actor_location(glm::vec3{right_hand_world}, false, false);
         m_overlap_detection_actor->set_actor_rotation(right_hand_euler, false);
 
         if (!g_framework->is_drawing_ui()) {
@@ -3488,7 +3508,7 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
 
     // Update overlapped components and overlap actor transform (left)
     if (is_live_tracked_object(m_overlap_detection_actor_left)) {
-        m_overlap_detection_actor_left->set_actor_location(left_hand_position, false, false);
+        m_overlap_detection_actor_left->set_actor_location(glm::vec3{left_hand_world}, false, false);
         m_overlap_detection_actor_left->set_actor_rotation(left_hand_euler, false);
 
         if (!g_framework->is_drawing_ui()) {
@@ -3628,12 +3648,12 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
 
         using Hand = MotionControllerStateBase::Hand;
         const auto& hand_rotation = state.hand != Hand::HMD ? (state.hand == Hand::RIGHT ? right_hand_rotation : left_hand_rotation) : head_rotation;
-        const auto& hand_position = state.hand != Hand::HMD ? (state.hand == Hand::RIGHT ? right_hand_position : left_hand_position) : final_position;
+        const auto& hand_position = state.hand != Hand::HMD ? (state.hand == Hand::RIGHT ? right_hand_world : left_hand_world) : final_position;
         const auto& hand_euler = state.hand != Hand::HMD ? (state.hand == Hand::RIGHT ? right_hand_euler : left_hand_euler) : head_euler;
 
         const auto adjusted_rotation = hand_rotation * glm::inverse(state.rotation_offset);
         const auto adjusted_euler = glm::degrees(utility::math::euler_angles_from_steamvr(adjusted_rotation));
-        const auto adjusted_location = hand_position + (quat_converter * (adjusted_rotation * state.location_offset));
+        const auto adjusted_location = hand_position + glm::dvec3{quat_converter * (adjusted_rotation * state.location_offset)};
 
         if (state.adjusting) {
             // Create a temporary actor that visualizes how we're adjusting the component
@@ -3755,7 +3775,7 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
             const auto mqi = glm::inverse(mq);
 
             state.rotation_offset = mqi * hand_rotation;
-            state.location_offset = mqi * utility::math::ue4_to_glm(hand_position - orig_position);
+            state.location_offset = mqi * utility::math::ue4_to_glm(glm::vec3{hand_position - glm::dvec3{orig_position}});
         } else {
             if (state.adjustment_visualizer != nullptr) {
                 state.adjustment_visualizer->destroy_actor();
@@ -3765,7 +3785,7 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
                 state.visualizer_identity = {};
             }
 
-            comp->set_world_location(adjusted_location, false, false);
+            place_exactly(comp, adjusted_location);
             comp->set_world_rotation(adjusted_euler, false, false);
         }
 
@@ -4473,9 +4493,9 @@ void UObjectHook::update_persistent_states() {
 }
 
 void UObjectHook::update_motion_controller_components(
-    const glm::vec3& hmd_location, const glm::vec3& hmd_euler,
-    const glm::vec3& left_hand_location, const glm::vec3& left_hand_euler,
-    const glm::vec3& right_hand_location, const glm::vec3& right_hand_euler) 
+    const glm::dvec3& hmd_location, const glm::vec3& hmd_euler,
+    const glm::dvec3& left_hand_location, const glm::vec3& left_hand_euler,
+    const glm::dvec3& right_hand_location, const glm::vec3& right_hand_euler) 
 {
     const auto mc_c = sdk::UMotionControllerComponent::static_class();
 
@@ -4544,10 +4564,10 @@ void UObjectHook::update_motion_controller_components(
             const auto hand = mc->get_hand();
 
             if (hand == sdk::EControllerHand::Left) {
-                mc->set_world_location(left_hand_location, false, false);
+                place_exactly(mc, left_hand_location);
                 mc->set_world_rotation(left_hand_euler, false);
             } else if (hand == sdk::EControllerHand::Right) {
-                mc->set_world_location(right_hand_location, false, false);
+                place_exactly(mc, right_hand_location);
                 mc->set_world_rotation(right_hand_euler, false);
             }
         } else if (mc->has_motion_source()) {
@@ -4555,21 +4575,21 @@ void UObjectHook::update_motion_controller_components(
             const auto motion_source_str = motion_source.to_string();
 
             if (motion_source_str == L"Left") {
-                mc->set_world_location(left_hand_location, false, false);
+                place_exactly(mc, left_hand_location);
                 mc->set_world_rotation(left_hand_euler, false);
             } else if (motion_source_str == L"Right") {
-                mc->set_world_location(right_hand_location, false, false);
+                place_exactly(mc, right_hand_location);
                 mc->set_world_rotation(right_hand_euler, false);
             } else if (motion_source_str == L"Head" || motion_source_str == L"HMD") {
-                mc->set_world_location(hmd_location, false, false);
+                place_exactly(mc, hmd_location);
                 mc->set_world_rotation(hmd_euler, false);
             }
         } else {
             if (mc->get_hand() == sdk::EControllerHand::Left) {
-                mc->set_world_location(left_hand_location, false, false);
+                place_exactly(mc, left_hand_location);
                 mc->set_world_rotation(left_hand_euler, false);
             } else if (mc->get_hand() == sdk::EControllerHand::Right) {
-                mc->set_world_location(right_hand_location, false, false);
+                place_exactly(mc, right_hand_location);
                 mc->set_world_rotation(right_hand_euler, false);
             }
         }

@@ -168,8 +168,11 @@ bool should_suppress_openxr_rehook_guard() {
 }
 
 void Framework::notify_render_activity() {
+    // Called by the render thread several times a frame. Presenting holds this lock throughout, and hook_monitor() itself takes
+    // a held lock for a sign of life: waiting here would only stall rendering.
+    std::unique_lock _{ m_hook_monitor_mutex, std::try_to_lock };
+    if (!_.owns_lock()) { return; }
     const auto now = std::chrono::steady_clock::now();
-    std::scoped_lock _{ m_hook_monitor_mutex };
     m_last_present_time = now;
     m_last_message_time = now;
     m_last_chance_time = now + std::chrono::seconds(1);
@@ -1295,6 +1298,12 @@ void Framework::on_direct_input_keys(const std::array<uint8_t, 256>& keys) {
 
 std::filesystem::path Framework::get_persistent_dir() {
     auto return_appdata_dir = []() -> std::filesystem::path {
+        // Automated tests keep their settings and log apart from the player's.
+        if (const auto* test_dir = _wgetenv(L"UEVR_TEST_DIR"); test_dir != nullptr && *test_dir != 0) {
+            std::filesystem::create_directories(test_dir);
+            return test_dir;
+        }
+
         wchar_t app_data_path[MAX_PATH]{};
         SHGetSpecialFolderPathW(0, app_data_path, CSIDL_APPDATA, false);
 

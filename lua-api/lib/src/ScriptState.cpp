@@ -187,8 +187,12 @@ void ScriptState::on_frame() {
 
                 if (m_gc_data.gc_mode == ScriptState::GarbageCollectionMode::GENERATIONAL) {
                     lua_gc(m_lua, LUA_GCSTEP, 1);
-                } else {
-                    while (lua_gc(m_lua, LUA_GCSTEP, 1) == 0) {
+                } else if (m_gc_pacer.due((size_t)lua_gc(m_lua, LUA_GCCOUNT))) {
+                    while (true) {
+                        if (lua_gc(m_lua, LUA_GCSTEP, 1) != 0) {
+                            m_gc_pacer.finished((size_t)lua_gc(m_lua, LUA_GCCOUNT));
+                            break;
+                        }
                         if (std::chrono::high_resolution_clock::now() - now >= m_gc_data.gc_budget) {
                             break;
                         }

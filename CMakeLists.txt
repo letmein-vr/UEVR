@@ -609,6 +609,142 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	unset(CMKR_SOURCES)
 endif()
 
+# Target quad-views-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET quad-views-tests)
+	set(quad-views-tests_SOURCES "")
+
+	list(APPEND quad-views-tests_SOURCES
+		"tests/QuadViewsTests.cpp"
+	)
+
+	list(APPEND quad-views-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${quad-views-tests_SOURCES})
+	add_executable(quad-views-tests)
+
+	if(quad-views-tests_SOURCES)
+		target_sources(quad-views-tests PRIVATE ${quad-views-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT quad-views-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${quad-views-tests_SOURCES})
+
+	target_compile_features(quad-views-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(quad-views-tests PRIVATE
+		"src/"
+		"dependencies/openvr/headers"
+	)
+
+	add_test(NAME quad-views-tests COMMAND quad-views-tests)
+	set_tests_properties(quad-views-tests PROPERTIES TIMEOUT 30)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
+# Target quad-views-d3d12-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET quad-views-d3d12-tests)
+	set(quad-views-d3d12-tests_SOURCES "")
+
+	list(APPEND quad-views-d3d12-tests_SOURCES
+		"tests/QuadViewsD3D12Tests.cpp"
+	)
+
+	list(APPEND quad-views-d3d12-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${quad-views-d3d12-tests_SOURCES})
+	add_executable(quad-views-d3d12-tests)
+
+	if(quad-views-d3d12-tests_SOURCES)
+		target_sources(quad-views-d3d12-tests PRIVATE ${quad-views-d3d12-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT quad-views-d3d12-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${quad-views-d3d12-tests_SOURCES})
+
+	target_compile_features(quad-views-d3d12-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(quad-views-d3d12-tests PRIVATE
+		"src/"
+	)
+
+	target_link_libraries(quad-views-d3d12-tests PRIVATE
+		d3d12
+		dxgi
+		d3dcompiler
+	)
+
+	add_test(NAME quad-views-d3d12-tests COMMAND quad-views-d3d12-tests composite)
+	add_test(NAME quad-views-d3d12-warp-tests COMMAND quad-views-d3d12-tests warp)
+	set_tests_properties(quad-views-d3d12-tests quad-views-d3d12-warp-tests PROPERTIES TIMEOUT 90)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
+# Target warp-replay
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET warp-replay)
+	set(warp-replay_SOURCES "")
+
+	list(APPEND warp-replay_SOURCES
+		"tests/WarpReplay.cpp"
+	)
+
+	list(APPEND warp-replay_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${warp-replay_SOURCES})
+	add_executable(warp-replay)
+
+	if(warp-replay_SOURCES)
+		target_sources(warp-replay PRIVATE ${warp-replay_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT warp-replay)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${warp-replay_SOURCES})
+
+	target_compile_features(warp-replay PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(warp-replay PRIVATE
+		"src/"
+	)
+
+	target_link_libraries(warp-replay PRIVATE
+		d3d12
+		dxgi
+	)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
 # Target stock-frame-migration-tests
 if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	set(CMKR_TARGET stock-frame-migration-tests)
@@ -1528,6 +1664,7 @@ list(APPEND luavrlib_SOURCES
 	"lua-api/lib/src/datatypes/Vector.cpp"
 	"lua-api/lib/src/datatypes/XInput.cpp"
 	"lua-api/lib/include/ScriptContext.hpp"
+	"lua-api/lib/include/ScriptGcPacer.hpp"
 	"lua-api/lib/include/ScriptPrerequisites.hpp"
 	"lua-api/lib/include/ScriptState.hpp"
 	"lua-api/lib/include/ScriptUtility.hpp"
@@ -1850,34 +1987,44 @@ list(APPEND uevr_SOURCES
 	"src/mods/pluginloader/FRHITexture2DFunctions.hpp"
 	"src/mods/pluginloader/FRenderTargetPoolHook.hpp"
 	"src/mods/pluginloader/FUObjectArrayFunctions.hpp"
+	"src/mods/pluginloader/ModCapabilities.hpp"
 	"src/mods/pluginloader/UScriptStructFunctions.hpp"
 	"src/mods/uobjecthook/SDKDumper.hpp"
 	"src/mods/vr/B1RendererEntry.hpp"
 	"src/mods/vr/BodycamTextureLayout.hpp"
+	"src/mods/vr/Borderlands4HudPanels.hpp"
 	"src/mods/vr/Borderlands4ReticleLayer.hpp"
 	"src/mods/vr/Borderlands4Slate.hpp"
 	"src/mods/vr/BreathedgeInventoryPolicy.hpp"
 	"src/mods/vr/CVarDiagnostics.hpp"
 	"src/mods/vr/CVarExistingPriority.hpp"
 	"src/mods/vr/CVarManager.hpp"
+	"src/mods/vr/CommandListHooks.hpp"
 	"src/mods/vr/CompatibilityPolicy.hpp"
 	"src/mods/vr/ControllerTouchBindings.hpp"
+	"src/mods/vr/CpuTimes.hpp"
 	"src/mods/vr/D3D11Component.hpp"
 	"src/mods/vr/D3D12Component.hpp"
+	"src/mods/vr/DesktopSpectator.hpp"
 	"src/mods/vr/DispatchMovie.hpp"
 	"src/mods/vr/DispatchMovieD3D11.hpp"
 	"src/mods/vr/DispatchMovieD3D12.hpp"
 	"src/mods/vr/DispatchMovieOpenXR.hpp"
 	"src/mods/vr/DispatchMoviePolicy.hpp"
+	"src/mods/vr/DlssPreset.hpp"
 	"src/mods/vr/DuneFrameHandoff.hpp"
 	"src/mods/vr/DuneFrameHandoffDiscovery.hpp"
 	"src/mods/vr/DuneNativeTransaction.hpp"
 	"src/mods/vr/DuneRendererAbi.hpp"
 	"src/mods/vr/DuneSmartGI.hpp"
 	"src/mods/vr/DuneSmartGIContract.hpp"
+	"src/mods/vr/DxilCameraPatch.hpp"
+	"src/mods/vr/DxilViewPatch.hpp"
 	"src/mods/vr/FFakeStereoRenderingHook.hpp"
 	"src/mods/vr/FinchAimPose.hpp"
 	"src/mods/vr/FinchMenuView.hpp"
+	"src/mods/vr/FrameLock.hpp"
+	"src/mods/vr/FrameWarp.hpp"
 	"src/mods/vr/GalacticRacerBink.hpp"
 	"src/mods/vr/GalacticRacerBinkCode.hpp"
 	"src/mods/vr/GalacticRacerBinkSeek.hpp"
@@ -1897,11 +2044,15 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/GearsEDayAllocation.hpp"
 	"src/mods/vr/GearsEDayNativeContracts.hpp"
 	"src/mods/vr/GearsEDayNativeFix.hpp"
+	"src/mods/vr/GpuProfiler.hpp"
+	"src/mods/vr/GpuTimes.hpp"
 	"src/mods/vr/HalloweenNativeFix.hpp"
 	"src/mods/vr/HalloweenRenderTargets.hpp"
 	"src/mods/vr/HellraiserCaptureLayout.hpp"
 	"src/mods/vr/HiFiRushRendererEntry.hpp"
+	"src/mods/vr/HiddenArea.hpp"
 	"src/mods/vr/IXRTrackingSystemHook.hpp"
+	"src/mods/vr/InnerSkip.hpp"
 	"src/mods/vr/KtjLCloudHook.hpp"
 	"src/mods/vr/KtjLCloudOutput.hpp"
 	"src/mods/vr/KtjLCloudOutputContracts.hpp"
@@ -1917,37 +2068,51 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/KtjLRendererEntry.hpp"
 	"src/mods/vr/KtjLShadowGather.hpp"
 	"src/mods/vr/KtjLShadowGatherHook.hpp"
+	"src/mods/vr/MenuWait.hpp"
+	"src/mods/vr/MibChaseHud.hpp"
 	"src/mods/vr/NativeFrameDiagnostics.hpp"
 	"src/mods/vr/NativeFrameDiagnosticsJson.hpp"
 	"src/mods/vr/NativeOpenXRArrayD3D12.hpp"
 	"src/mods/vr/NativeOpenXRArrayPolicy.hpp"
 	"src/mods/vr/NativeOpenXRAsyncWorker.hpp"
+	"src/mods/vr/NativeOpenXRSubmitGuard.hpp"
 	"src/mods/vr/NativeOpenXRWaitOnly.hpp"
 	"src/mods/vr/NativeStereoCopyExtent.hpp"
 	"src/mods/vr/OverlayComponent.hpp"
+	"src/mods/vr/PairedDraws.hpp"
 	"src/mods/vr/ParadoxDriveRHI.hpp"
 	"src/mods/vr/ParadoxDriveRHIContracts.hpp"
 	"src/mods/vr/PhantomBladeZeroNative.hpp"
 	"src/mods/vr/PhantomBladeZeroUI.hpp"
+	"src/mods/vr/PipelineTwins.hpp"
 	"src/mods/vr/Pre57SlateCode.hpp"
 	"src/mods/vr/Pre57SlateDiscovery.hpp"
 	"src/mods/vr/Pre57SlateSafety.hpp"
+	"src/mods/vr/QuadViewCompositor.hpp"
+	"src/mods/vr/QuadViewGaze.hpp"
+	"src/mods/vr/QuadViews.hpp"
 	"src/mods/vr/RenderTargetPoolHook.hpp"
 	"src/mods/vr/SWZeroCompanyBinary.hpp"
 	"src/mods/vr/SatisfactoryModular.hpp"
 	"src/mods/vr/SatisfactoryRuntime.hpp"
 	"src/mods/vr/SifuMeshCommands.hpp"
 	"src/mods/vr/SifuRendererEntry.hpp"
+	"src/mods/vr/SpeedTest.hpp"
 	"src/mods/vr/Stalker2NativeD3D12.hpp"
 	"src/mods/vr/Stalker2NativePolicy.hpp"
+	"src/mods/vr/Stalker2Pipelines.hpp"
+	"src/mods/vr/Stalker2QuadCode.hpp"
+	"src/mods/vr/SteadyCamera.hpp"
 	"src/mods/vr/SteamFrameBindings.hpp"
 	"src/mods/vr/SteamFrameInput.hpp"
+	"src/mods/vr/SteamVrFrame.hpp"
 	"src/mods/vr/StellarBladeRendererEntry.hpp"
 	"src/mods/vr/StellarBladeSlate.hpp"
 	"src/mods/vr/StockFrameBindingMigration.hpp"
 	"src/mods/vr/StupidNeverDiesUI.hpp"
 	"src/mods/vr/Subnautica2BetaRenderTarget.hpp"
 	"src/mods/vr/Subnautica2BetaSlate.hpp"
+	"src/mods/vr/UE426RendererExtent.hpp"
 	"src/mods/vr/UE521ViewExtension.hpp"
 	"src/mods/vr/UE521ViewExtensionCode.hpp"
 	"src/mods/vr/UE57SlateSymbols.hpp"
@@ -1957,12 +2122,18 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/UE58NativeFix.hpp"
 	"src/mods/vr/UE58OwnedUITexture.hpp"
 	"src/mods/vr/UE58UIInitialization.hpp"
+	"src/mods/vr/UE59D3D12PresentState.hpp"
 	"src/mods/vr/UE59NativeContracts.hpp"
 	"src/mods/vr/UE59NativeD3D11.hpp"
 	"src/mods/vr/UE59NativeFix.hpp"
+	"src/mods/vr/UE59PlanarReflection.hpp"
 	"src/mods/vr/UE59Slate.hpp"
 	"src/mods/vr/UE59ViewExtension.hpp"
+	"src/mods/vr/UploadMemoryCopy.hpp"
 	"src/mods/vr/UpscaleHelper.hpp"
+	"src/mods/vr/ViewDrawCounters.hpp"
+	"src/mods/vr/WarpChoice.hpp"
+	"src/mods/vr/WarpRecorder.hpp"
 	"src/mods/vr/d3d12/ComPtr.hpp"
 	"src/mods/vr/d3d12/CommandContext.hpp"
 	"src/mods/vr/d3d12/DirectXTK.hpp"
@@ -1993,6 +2164,7 @@ list(APPEND uevr_SOURCES
 	"src/utility/HiFiRushHookMemory.hpp"
 	"src/utility/HookDiagnostics.hpp"
 	"src/utility/ImGui.hpp"
+	"src/utility/ImageCodeRanges.hpp"
 	"src/utility/InputHookInstallation.hpp"
 	"src/utility/Logging.hpp"
 	"src/utility/Nascar26HookCompatibility.hpp"
@@ -2013,7 +2185,9 @@ list(APPEND uevr_SOURCES
 	"src/utility/UObjectCandidateSnapshot.hpp"
 	"src/utility/UObjectMetadataFilter.hpp"
 	"src/utility/UObjectScanBudget.hpp"
+	"src/utility/ValidationThreshold.hpp"
 	"src/utility/VirtualSlotValidation.hpp"
+	"src/utility/VtableExecutableValidation.hpp"
 	"src/uevr-imgui/imgui_impl_dx11.h"
 	"src/uevr-imgui/imgui_impl_dx12.h"
 	"src/uevr-imgui/imgui_impl_win32.h"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SteadyCamera.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -34,6 +35,7 @@ public:
         glm::quat last_aim_rot{glm::identity<glm::quat>()};
         bool was_called{false};
         bool auto_enabled_decoupled_pitch{false};
+        uevr::steady_camera::Aim steady{};
     };
 
 public:

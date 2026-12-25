@@ -1,7 +1,10 @@
 #include "../../VR.hpp"
 
 #include "OpenVR.hpp"
+#include "OpenXR.hpp"
+#include "../SpeedTest.hpp"
 #include "../SteamFrameInput.hpp"
+#include "../../../utility/Logging.hpp"
 #include "utility/PacingRecorder.hpp"
 
 namespace runtimes {
@@ -13,6 +16,38 @@ VRRuntime::Error OpenVR::synchronize_frame(std::optional<uint32_t> frame_count, 
     }
 
     if (this->frame_synced) {
+        return VRRuntime::Error::SUCCESS;
+    }
+
+    // SteamVR holds this thread until the headset wants the next picture, up to a whole frame. The game must be able to
+    // read head positions meanwhile, so the answer goes to a place of its own first.
+    if (OpenXR::frame_lock_active()) {
+        std::scoped_lock waiting{this->wait_mtx};
+        if (this->frame_synced) { return VRRuntime::Error::SUCCESS; }
+        static std::array<vr::TrackedDevicePose_t, vr::k_unMaxTrackedDeviceCount> shown_next{}, one_after{}; // Under wait_mtx.
+        vr::VRCompositor()->SetTrackingSpace(vr::TrackingUniverseStanding);
+        utility::pacing::ScopedEvent pacing{utility::pacing::Stage::wait_poses,
+            frame_count ? utility::pacing::Domain::engine : utility::pacing::Domain::unknown, frame_count.value_or(0)};
+        pacing.data().callsite = static_cast<uint32_t>(callsite);
+        pacing.data().runtime_id = diagnostic_id;
+        const auto result = [&] {
+            uevr::quad_views::SpeedTest::Timer _speed_test_wait{uevr::quad_views::SpeedTest::WAIT_FRAME};
+            return vr::VRCompositor()->WaitGetPoses(shown_next.data(), vr::k_unMaxTrackedDeviceCount, one_after.data(), vr::k_unMaxTrackedDeviceCount);
+        }();
+        pacing.finish(static_cast<int32_t>(result));
+        if (result != vr::VRCompositorError_None) { return (VRRuntime::Error)result; }
+        std::unique_lock _{ this->pose_mtx };
+        this->real_render_poses = shown_next;
+        this->real_game_poses = one_after;
+        this->waited_frame = frame_count ? *frame_count : this->submitted_frame > 0 ? this->submitted_frame + 1 : 0;
+        if (this->display_period <= 0) {
+            const auto rate = this->hmd->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_DisplayFrequency_Float);
+            this->display_period = rate >= 30 && rate <= 500 ? 1.0f / rate : 1.0f / 90;
+        }
+        this->got_first_valid_poses = true;
+        this->got_first_sync = true;
+        this->frame_synced = true;
+        this->should_update_eye_matrices = true;
         return VRRuntime::Error::SUCCESS;
     }
 
@@ -59,6 +94,13 @@ VRRuntime::Error OpenVR::update_poses(bool from_view_extensions, uint32_t frame_
     };
 
     memcpy(this->render_poses.data(), this->real_render_poses.data(), sizeof(this->render_poses));
+    if (OpenXR::frame_lock_active()) {
+        const auto ahead = frame_count != 0 ? uevr::steamvr::frames_ahead(this->waited_frame, frame_count) : std::nullopt;
+        for (size_t i = 0; ahead && i < this->render_poses.size(); ++i) {
+            this->render_poses[i] = uevr::steamvr::pose_for(this->real_render_poses[i], this->real_game_poses[i], *ahead, this->display_period);
+        }
+        ++this->frames_by_lead[ahead ? (std::min)(*ahead + 1, 3u) : 0];
+    }
     
     // Update grip and aim poses independently of render poses
     if (this->pose_action != vr::k_ulInvalidActionHandle && this->grip_pose_action != vr::k_ulInvalidActionHandle && 
@@ -340,7 +382,35 @@ void OpenVR::destroy() {
 
 void  OpenVR::enqueue_render_poses(uint32_t frame_count) {
     std::unique_lock _{ this->pose_mtx };
+    if (OpenXR::frame_lock_active()) {
+        const auto presenting = VR::get()->get_present_thread_id();
+        if (presenting != 0 && presenting != GetCurrentThreadId()) {
+            this->frame_lock.recorded(frame_count); // Its picture is not up yet.
+            return;
+        }
+        this->frame_lock.shown(frame_count);
+    }
     enqueue_render_poses_unsafe(frame_count);
+}
+
+void OpenVR::choose_shown_frame() {
+    if (!OpenXR::frame_lock_active()) { return; }
+    std::unique_lock _{ this->pose_mtx };
+    if (!this->has_render_frame_count) {
+        if (const auto frame = this->frame_lock.take()) { enqueue_render_poses_unsafe(*frame); }
+    }
+    SPDLOG_INFO_EVERY_N_SEC(10, "[FrameLock] SteamVR: frames shown by tag {}, by turn {} of {}; head positions for the next picture {}, one later {}, more {}, unknown {}",
+        this->frame_lock.shown_count, this->frame_lock.taken_count, this->frame_lock.recorded_count,
+        this->frames_by_lead[1], this->frames_by_lead[2], this->frames_by_lead[3], this->frames_by_lead[0]);
+}
+
+uevr::quad_views::EyeLens OpenVR::get_eye_lens(uint32_t eye) const {
+    uevr::quad_views::EyeLens out{};
+    if (eye < 2) {
+        const auto& raw = this->raw_projections[eye];
+        out.lens = uevr::steamvr::lens_of({raw[0], raw[1], raw[2], raw[3]});
+    }
+    return out;
 }
 
 void OpenVR::enqueue_render_poses_unsafe(uint32_t frame_count) {
@@ -353,6 +423,7 @@ vr::HmdMatrix34_t OpenVR::get_pose_for_submit() {
 
     const auto frame_count = has_render_frame_count ? internal_render_frame_count : internal_frame_count;
     const auto out = get_hmd_pose(frame_count);
+    if (this->has_render_frame_count) { this->submitted_frame = frame_count; }
 
     this->has_render_frame_count = false;
 

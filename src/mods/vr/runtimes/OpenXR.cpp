@@ -1365,7 +1365,7 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
     pacing_wait.data().runtime_id = diagnostic_id;
     pacing_wait.data().callsite = static_cast<uint32_t>(callsite);
     const auto wait_frame_start = std::chrono::steady_clock::now();
-    auto result = xrWaitFrame(this->session, &frame_wait_info, &local_frame_state);
+    auto result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_wait{uevr::quad_views::SpeedTest::WAIT_FRAME}; return xrWaitFrame(this->session, &frame_wait_info, &local_frame_state); }();
     const auto wait_frame_end = std::chrono::steady_clock::now();
     const auto wait_frame_duration = wait_frame_end - wait_frame_start;
     {
@@ -1443,6 +1443,7 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
         }
 
         this->frame_state = local_frame_state;
+        this->waited_frame = frame_count ? *frame_count : this->last_submit_state.frame_count > 0 ? this->last_submit_state.frame_count + 1 : 0;
 
         // Initialize all the existing frame states if they aren't already so we don't get some random error when calling xrEndFrame
         for (auto& pipeline_state : this->pipeline_states) {
@@ -1642,7 +1643,12 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     // before xrWaitFrame has finished on the previous frame
     // This is usually the case *most* of the time, but sometimes the game thread will
     // actually execute after xrWaitFrame has finished, so we don't need to adjust the frame state
-    if (pipeline_state.prev_frame_count + 1 < frame_count) {
+    const auto locked_time = frame_lock_active() ? uevr::frame_lock::display_time(this->frame_state.predictedDisplayTime,
+        this->frame_state.predictedDisplayPeriod, this->waited_frame, frame_count) : std::nullopt;
+    if (locked_time) {
+        pipeline_state.frame_state = this->frame_state;
+        pipeline_state.frame_state.predictedDisplayTime = *locked_time;
+    } else if (pipeline_state.prev_frame_count + 1 < frame_count) {
         // Update the main frame state's predicted display time because it's possible that
         // the game thread can run multiple times before xrWaitFrame has finished
         // So maybe we will end up predicting more than one period ahead at times
@@ -1874,6 +1880,59 @@ uint32_t OpenXR::get_height() const {
     return this->get_height_for_scale(scale);
 }
 
+uevr::quad_views::EyeLens OpenXR::get_eye_lens(uint32_t eye) const {
+    uevr::quad_views::EyeLens out{};
+    if (eye < 2 && this->has_valid_projection_data) {
+        const auto& raw = this->raw_projections[eye];
+        out.lens = {raw[0], raw[1], raw[2], raw[3]};
+        std::scoped_lock _{this->lens_mtx};
+        out.mesh = this->hidden_mesh[eye];
+    }
+    return out;
+}
+
+// Some runtimes know the mesh only a while after the session has begun, so an empty answer is asked for again a few times.
+void OpenXR::ask_for_hidden_mesh() {
+    const auto now = std::chrono::steady_clock::now();
+    if (this->hidden_mesh_asks == 0 || now < this->next_hidden_mesh_ask ||
+        (this->session_state != XR_SESSION_STATE_VISIBLE && this->session_state != XR_SESSION_STATE_FOCUSED)) { return; }
+    this->next_hidden_mesh_ask = now + std::chrono::seconds(3);
+    --this->hidden_mesh_asks;
+    PFN_xrGetVisibilityMaskKHR get{};
+    if (!this->enabled_extensions.contains(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME) ||
+        XR_FAILED(xrGetInstanceProcAddr(this->instance, "xrGetVisibilityMaskKHR", (PFN_xrVoidFunction*)&get)) || get == nullptr) {
+        this->hidden_mesh_asks = 0;
+        spdlog::info("[LensMask] The headset's software gives no hidden area; a circle is used");
+        return;
+    }
+    std::array<std::vector<float>, 2> found{};
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+        XrVisibilityMaskKHR mask{XR_TYPE_VISIBILITY_MASK_KHR};
+        const auto ask = [&] { return get(this->session, this->view_config, eye, XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &mask); };
+        if (XR_FAILED(ask()) || mask.vertexCountOutput == 0 || mask.indexCountOutput == 0) { break; }
+        std::vector<XrVector2f> vertices(mask.vertexCountOutput);
+        std::vector<uint32_t> indices(mask.indexCountOutput);
+        mask.vertexCapacityInput = mask.vertexCountOutput;
+        mask.vertices = vertices.data();
+        mask.indexCapacityInput = mask.indexCountOutput;
+        mask.indices = indices.data();
+        if (XR_FAILED(ask())) { break; }
+        const size_t count = std::min<size_t>(mask.indexCountOutput, indices.size()) / 3 * 3;
+        for (size_t i = 0; i < count; ++i) {
+            if (indices[i] >= vertices.size()) { found[eye].clear(); break; }
+            found[eye].push_back(vertices[indices[i]].x);
+            found[eye].push_back(vertices[indices[i]].y);
+        }
+    }
+    const bool complete = !found[0].empty() && !found[1].empty();
+    spdlog::info("[LensMask] Hidden area from the headset: {} and {} triangles", found[0].size() / 6, found[1].size() / 6);
+    if (complete) {
+        this->hidden_mesh_asks = 0;
+        std::scoped_lock _{this->lens_mtx};
+        this->hidden_mesh = std::move(found);
+    }
+}
+
 VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
     std::scoped_lock _{event_mtx};
 
@@ -1926,6 +1985,8 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
                     this->last_successful_pose_update = {};
                     this->accepted_relaxed_startup_poses = false;
                     this->session_ready_since = std::chrono::steady_clock::now();
+                    this->hidden_mesh_asks = 10;
+                    this->next_hidden_mesh_ask = {};
                     this->last_ready_state_probe_log = {};
                     this->last_valid_pose_probe_log = {};
                     spdlog::info("[OpenXR] Session is READY; synchronizing first frame");
@@ -1991,6 +2052,9 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
             if (this->session_state != XR_SESSION_STATE_READY) {
                 this->session_ready_since = {};
             }
+        } else if (bh->type == XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR) {
+            this->hidden_mesh_asks = 3;
+            this->next_hidden_mesh_ask = {};
         } else if (bh->type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             uevr::dispatch_movie::invalidate_presentation();
             this->wants_reset_origin = true;
@@ -1999,6 +2063,8 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
         edb = {XR_TYPE_EVENT_DATA_BUFFER};
         result = xrPollEvent(this->instance, &edb);
     } 
+
+    this->ask_for_hidden_mesh();
     
     if (result != XR_EVENT_UNAVAILABLE) {
         spdlog::error("VR: xrPollEvent failed: {}", this->get_result_string(result));
@@ -2638,7 +2704,37 @@ void OpenXR::enqueue_render_poses(uint32_t frame_count) {
     //std::unique_lock __{ this->pose_mtx };
     std::scoped_lock __{ this->sync_assignment_mtx };
 
+    if (frame_lock_active()) {
+        const auto presenting = VR::get()->get_present_thread_id();
+        if (presenting != 0 && presenting != GetCurrentThreadId()) {
+            this->frame_lock.recorded(frame_count); // Its picture is not up yet.
+            return;
+        }
+        this->frame_lock.shown(frame_count);
+    }
+
     enqueue_render_poses_unsafe(frame_count);
+}
+
+bool OpenXR::frame_lock_active() {
+    static const bool this_game = [] {
+        wchar_t path[MAX_PATH * 2]{};
+        return GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path))) != 0 && uevr::games::is_stalker2_executable_path(path);
+    }();
+    if (!this_game || !uevr::frame_lock::g_wanted.load(std::memory_order_relaxed) || uevr::quad_views::SpeedTest::get().now().old_positions) { return false; }
+    const auto& vr = VR::get();
+    return vr != nullptr && !vr->is_using_afr() && !vr->is_native_stereo_fix_enabled();
+}
+
+void OpenXR::choose_shown_frame() {
+    if (!frame_lock_active()) { return; }
+    std::scoped_lock _{this->sync_assignment_mtx};
+    if (!this->has_render_frame_count) {
+        if (const auto frame = this->frame_lock.take()) { enqueue_render_poses_unsafe(*frame); }
+    }
+    SPDLOG_INFO_EVERY_N_SEC(10, "[FrameLock] Frames shown by tag {}, by turn {} of {} that could not be tagged; tags kept {}",
+        this->frame_lock.shown_count, this->frame_lock.taken_count, this->frame_lock.recorded_count,
+        uevr::frame_lock::g_kept_tags.load(std::memory_order_relaxed));
 }
 
 void OpenXR::enqueue_render_poses_unsafe(uint32_t frame_count) {
@@ -3777,7 +3873,7 @@ XrResult OpenXR::begin_frame(const char* caller) {
     pacing_begin.data().runtime_id = diagnostic_id;
     pacing_begin.data().wait_sequence = last_wait_trace_sequence;
     pacing_begin.data().display_time = frame_state.predictedDisplayTime;
-    auto result = xrBeginFrame(this->session, &frame_begin_info);
+    auto result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_begin{uevr::quad_views::SpeedTest::BEGIN_FRAME}; return xrBeginFrame(this->session, &frame_begin_info); }();
     pacing_begin.finish(static_cast<int32_t>(result));
     if (collect_frame_timing) {
         this->begin_frame_timing.add(std::chrono::steady_clock::now() - begin_frame_start);
@@ -4174,7 +4270,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     pacing_end.data().runtime_id = diagnostic_id;
     pacing_end.data().wait_sequence = last_wait_trace_sequence;
     pacing_end.data().display_time = frame_end_info.displayTime;
-    auto result = xrEndFrame(this->session, &frame_end_info);
+    auto result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_end{uevr::quad_views::SpeedTest::END_FRAME}; return xrEndFrame(this->session, &frame_end_info); }();
     pacing_end.finish(static_cast<int32_t>(result));
     if (keep_independent_ui && result == XR_SUCCESS) {
         const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;

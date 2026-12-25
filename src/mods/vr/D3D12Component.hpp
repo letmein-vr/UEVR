@@ -30,6 +30,7 @@
 
 #include "PDAFWPlugin.h"
 #include "NativeOpenXRArrayPolicy.hpp"
+#include "QuadViewCompositor.hpp"
 
 class VR;
 namespace uevr::dispatch_movie { struct Frame; }
@@ -293,6 +294,12 @@ private:
     std::array<ComPtr<ID3D12Resource>, 3> m_nascar_scene_copy_sources{};
     std::array<ComPtr<ID3D12Resource>, 3> m_swgr_scene_copy_sources{};
     std::array<d3d12::CommandContext, 3> m_game_tex_commands{};
+
+    // Turns a frame drawn as quad views into two whole eyes, before anything else reads it.
+    void composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_RESOURCE_STATES state, UINT backbuffer_index);
+    uevr::quad_views::Compositor m_quad_view_compositor{};
+    uevr::quad_views::PresentOrder m_quad_view_order{};
+    std::array<d3d12::CommandContext, 3> m_quad_view_commands{};
     d3d12::CommandContext m_shf_mono_scene_commands{};
     bool m_shf_scene_retirement_deferred{};
     d3d12::CommandContext m_dune_hmd_mono_scene_commands{};

@@ -16,6 +16,7 @@
 #include "Framework.hpp"
 #include "mods/GameSpecific.hpp"
 #include "mods/vr/UE59D3D12PresentState.hpp"
+#include "mods/vr/CommandListHooks.hpp"
 #include "render/D3D12Diagnostics.hpp"
 #include "render/ShaderOverrideRegistry.hpp"
 
@@ -148,6 +149,7 @@ void add_unique_pointer_hook(
 }
 
 D3D12Hook::~D3D12Hook() {
+    uevr::quad_views::CommandListHooks::get().uninstall();
     unhook();
 }
 
@@ -496,6 +498,8 @@ bool D3D12Hook::hook() {
         spdlog::info("Initializing hooks");
         m_present_hook.reset();
         m_present1_hook.reset();
+        m_create_swap_chain_hook.reset();
+        m_create_swap_chain_for_hwnd_hook.reset();
         m_create_graphics_pipeline_state_hooks.clear();
         m_create_pipeline_state_hooks.clear();
         m_create_render_target_view_hooks.clear();
@@ -515,6 +519,8 @@ bool D3D12Hook::hook() {
         auto& present1_fn = (*(void***)target_swapchain)[22]; // Present1
         m_present_hook = std::make_unique<PointerHook>(&present_fn, (void*)&D3D12Hook::present);
         m_present1_hook = std::make_unique<PointerHook>(&present1_fn, (void*)&D3D12Hook::present1);
+        m_create_swap_chain_hook = std::make_unique<PointerHook>(&(*(void***)factory)[10], (void*)&D3D12Hook::create_swap_chain);
+        m_create_swap_chain_for_hwnd_hook = std::make_unique<PointerHook>(&(*(void***)factory)[15], (void*)&D3D12Hook::create_swap_chain_for_hwnd);
 
         std::unordered_set<uintptr_t> graphics_pipeline_state_slots{};
         std::unordered_set<uintptr_t> pipeline_state_stream_slots{};
@@ -704,6 +710,8 @@ bool D3D12Hook::unhook() {
 
     m_present_hook.reset();
     m_present1_hook.reset();
+    m_create_swap_chain_hook.reset();
+    m_create_swap_chain_for_hwnd_hook.reset();
     m_create_graphics_pipeline_state_hooks.clear();
     m_create_pipeline_state_hooks.clear();
     m_create_render_target_view_hooks.clear();
@@ -817,6 +825,7 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
 
     d3d12->m_inside_present = true;
     d3d12->m_swap_chain = swap_chain;
+    d3d12->m_swap_chain_window = swapchain_wnd;
 
     swap_chain->GetDevice(IID_PPV_ARGS(&d3d12->m_device));
 
@@ -1170,6 +1179,56 @@ void WINAPI D3D12Hook::set_pipeline_state(ID3D12GraphicsCommandList* command_lis
     auto bound_pipeline_state = shader_registry.resolve_d3d12_pipeline_state(pipeline_state);
     shader_registry.note_d3d12_pipeline_state_bound(pipeline_state, bound_pipeline_state);
     original(command_list, bound_pipeline_state);
+}
+
+void D3D12Hook::release_swap_chain_of(HWND window) {
+    auto* const d3d12 = g_d3d12_hook;
+    if (d3d12 == nullptr || window == nullptr || d3d12->m_swap_chain == nullptr || d3d12->m_swap_chain_window != window) {
+        return;
+    }
+
+    spdlog::info("The game makes a new swap chain for its window: letting go of the old one");
+
+    // In this order: our buffer references may be all that keeps the old swap chain alive.
+    d3d12->m_swapchain_hook.reset();
+    if (d3d12->m_on_resize_buffers) {
+        d3d12->m_on_resize_buffers(*d3d12, d3d12->m_display_width, d3d12->m_display_height);
+    }
+
+    d3d12->m_swap_chain = nullptr;
+    d3d12->m_swapchain_0 = nullptr;
+    d3d12->m_swapchain_1 = nullptr;
+    d3d12->m_swap_chain_window = nullptr;
+    d3d12->m_is_phase_1 = true; // The next present takes up the new one.
+}
+
+HRESULT WINAPI D3D12Hook::create_swap_chain(IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap_chain) {
+    std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
+
+    if (desc != nullptr) {
+        release_swap_chain_of(desc->OutputWindow);
+    }
+
+    const auto result = g_d3d12_hook->m_create_swap_chain_hook->get_original<decltype(&D3D12Hook::create_swap_chain)>()(factory, device, desc, swap_chain);
+    if (FAILED(result)) {
+        spdlog::error("CreateSwapChain failed: {:x}", (uint32_t)result);
+    }
+    return result;
+}
+
+HRESULT WINAPI D3D12Hook::create_swap_chain_for_hwnd(IDXGIFactory2* factory, IUnknown* device, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen_desc, IDXGIOutput* output, IDXGISwapChain1** swap_chain)
+{
+    std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
+
+    release_swap_chain_of(window);
+
+    const auto result = g_d3d12_hook->m_create_swap_chain_for_hwnd_hook->get_original<decltype(&D3D12Hook::create_swap_chain_for_hwnd)>()(
+        factory, device, window, desc, fullscreen_desc, output, swap_chain);
+    if (FAILED(result)) {
+        spdlog::error("CreateSwapChainForHwnd failed: {:x}", (uint32_t)result);
+    }
+    return result;
 }
 
 thread_local int32_t g_resize_buffers_depth = 0;

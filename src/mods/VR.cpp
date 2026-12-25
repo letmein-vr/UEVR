@@ -1,5 +1,6 @@
 #define NOMINMAX
 
+#include "vr/QuadViewGaze.hpp"
 #include "vr/NativeOpenXRArrayPolicy.hpp"
 #include "vr/ControllerTouchBindings.hpp"
 #include "vr/StockFrameBindingMigration.hpp"
@@ -67,6 +68,9 @@
 #include "UObjectHook.hpp"
 #include "GameSpecific.hpp"
 #include "vr/KtjLOpenXRFactory.hpp"
+#include "vr/CommandListHooks.hpp"
+#include "vr/DriverThreads.hpp"
+#include "vr/StallWatch.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -3563,6 +3567,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 const std::unordered_set<std::string> wanted_extensions{
                     XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
                     XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME,
+                    XR_KHR_VISIBILITY_MASK_EXTENSION_NAME,
                     uevr::steam_frame::extension
                     // To be seen if we need more!
                 };
@@ -5319,6 +5324,8 @@ bool VR::should_defer_stalker2_openxr_frame_for_transition(const char* reason) {
 
 void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     ZoneScopedN(__FUNCTION__);
+    uevr::quad_views::StallWatch::get().tick();
+    uevr::quad_views::DriverThreads::run();
 
     // Exact Native selection excludes optional Mono/DIBR modes on every branch.
     const auto letterbox_runtime = get_runtime();
@@ -8148,6 +8155,18 @@ void VR::update_action_states(bool from_stalled_xinput) {
         actively_using_controller = true;
     }
 
+    // Held still without a button they stay in use, or the gun would leave the hand for the game's own animation. Only a button
+    // takes them up again after that, so a gamepad beside them is left alone.
+    for (int hand = 0; hand < 2; ++hand) {
+        const int index = hand == 0 ? get_left_controller_index() : get_right_controller_index();
+        if (index < 0 || !is_using_controllers()) { continue; }
+        const auto pose = get_transform(index, true);
+        const auto turn = glm::normalize(glm::quat_cast(glm::extractMatrixRotation(pose)));
+        if (m_held_controllers[hand].moved({pose[3].x, pose[3].y, pose[3].z}, {turn.x, turn.y, turn.z, turn.w})) {
+            m_last_controller_update = std::chrono::steady_clock::now();
+        }
+    }
+
     bool retry_gamepad = false;
     {
         std::scoped_lock recovery_lock{m_gamepad_recovery_mtx};
@@ -8843,6 +8862,72 @@ void VR::on_frame() {
     }
 
     m_last_mod_frame = std::chrono::steady_clock::now();
+
+    // Automated tests switch options with a file of "name value" lines, which is removed once read.
+    static const auto* test_dir = _wgetenv(L"UEVR_TEST_DIR");
+    if (static uint32_t test_frame{}; test_dir != nullptr && ++test_frame % 10 == 0) {
+        const auto path = std::filesystem::path{test_dir} / "command.txt";
+        std::error_code ec{};
+        if (std::filesystem::exists(path, ec)) {
+            std::string name{};
+            int value{};
+            if (std::ifstream file{path}; file) {
+                while (file >> name >> value) {
+                    spdlog::info("[Test] {} {}", name, value);
+                    if (name == "quad_views") { m_quad_views->value() = value != 0; }
+                    if (name == "quad_size") { m_quad_view_size->value() = (float)value; }
+                    if (name == "quad_wide") { m_quad_wide_size->value() = (float)value; }
+                    if (name == "shared_eyes") { m_shared_eyes->value() = value != 0; }
+                    if (name == "share_light") { uevr::quad_views::g_test_share_light.store(value != 0); }
+                    if (name == "share_fog_light") { uevr::quad_views::g_test_share_fog_light.store(value != 0); }
+                    if (name == "share_casters") { uevr::quad_views::g_test_share_casters.store(value != 0); }
+                    if (name == "lens_mask") { uevr::quad_views::g_test_lens_mask.store(value != 0); }
+                    if (name == "lens_size") { m_lens_mask_size->value() = (float)value; }
+                    if (name == "fast_dlss") { m_quad_fast_dlss->value() = value != 0; m_quad_fast_dlss_all->value() = value == 2; }
+                    if (name == "local_exposure") { uevr::quad_views::g_test_local_exposure.store(int(value)); }
+                    if (name == "skip_post") { uevr::quad_views::g_test_skip_post.store(int(value)); }
+                    if (name == "outer_probes") { uevr::quad_views::g_test_outer_probes.store(value != 0); }
+                    if (name == "outer_lumen") { uevr::quad_views::g_test_outer_lumen.store(value != 0); }
+                    if (name == "main_queue") { uevr::quad_views::g_test_main_queue.store(value != 0); }
+                    if (name == "frame_warp") { uevr::quad_views::g_test_frame_warp.store(int(value)); }
+                    if (name == "outer_dlss") { uevr::quad_views::g_test_outer_level.store(int(value)); }
+                    if (name == "edge_rr") { uevr::quad_views::g_test_edge_rr.store(int(value)); }
+                    if (name == "sun_rays") { uevr::quad_views::g_test_sun_rays.store(int(value)); }
+                    if (name == "warp_tint") { uevr::quad_views::g_test_warp_tint.store(int(value)); }
+                    if (name == "shake_sign") { uevr::quad_views::g_test_shake_sign.store(int(value)); }
+                    if (name == "move_lag") { uevr::quad_views::g_test_move_lag.store(int(value)); }
+                    if (name == "move_sign") { uevr::quad_views::g_test_move_sign.store(int(value)); }
+                    if (name == "move_trace") { uevr::quad_views::g_test_move_trace.store(int(value)); }
+                    if (name == "lost_root") { uevr::quad_views::g_test_lost_root.store(value != 0); }
+                    if (name == "steady") { uevr::quad_views::g_test_steady.store(value != 0); }
+                    if (name == "carried") { uevr::quad_views::g_test_carried.store(value != 0); }
+                    if (name == "warp_record") { auto& r = uevr::quad_views::WarpRecorder::get(); spdlog::info("[WarpRecorder] asked: {} {}", r.request(uevr::quad_views::WarpRecorder::root(Framework::get_persistent_dir()), std::chrono::milliseconds{value}), r.text()); }
+                    if (name == "right_movement") { uevr::quad_views::g_test_right_movement.store(value != 0); }
+                    if (name == "seen_materials") { uevr::quad_views::g_test_seen_materials.store(value != 0); }
+                    if (name == "driver_threads") { uevr::quad_views::DriverThreads::g_most.store(int(value)); }
+                    if (name == "spread_sky") { uevr::quad_views::g_test_spread_sky.store(value != 0); }
+                    if (name == "frame_lock") { uevr::frame_lock::g_wanted = value != 0; }
+                    if (name == "speed_test") { uevr::quad_views::SpeedTest::get().request(); }
+                    if (name == "inner_skip") { uevr::quad_views::g_test_inner_skip.store(value != 0); }
+                    if (name == "one_depth_list") { uevr::quad_views::g_test_one_depth_list.store(value != 0); }
+                    if (name == "share_sun") { uevr::quad_views::g_test_share_sun.store(value != 0); }
+                    if (name == "side_reflections") { uevr::quad_views::g_test_side_reflections.store(value != 0); }
+                    if (name == "hair_once") { uevr::quad_views::g_test_hair_once.store(value != 0); }
+                    if (name == "join_eyes") { uevr::quad_views::g_test_join_eyes.store(value != 0); }
+                    if (name == "merge_culling") { uevr::quad_views::g_test_merge_culling.store(value != 0); }
+                    if (name == "gaze_x") { uevr::quad_views::g_test_gaze_x.store(value); }
+                    if (name == "gaze_y") { uevr::quad_views::g_test_gaze_y.store(value); }
+                    if (name == "two_views_per_draw") { uevr::quad_views::CommandListHooks::get().twins().set_enabled(value != 0); }
+                    if (name == "gpu_profile") { uevr::quad_views::GpuProfiler::get().request(std::filesystem::path{test_dir} / ("gpu" + std::to_string(value) + ".txt"), value >= 10 && value < 100, value >= 100); }
+                    if (name == "count_draws") { m_count_view_draws->value() = value != 0; }
+                    if (name == "pair_by_size") { uevr::quad_views::CommandListHooks::get().paired().pair_by_size.store(value != 0); }
+                    if (name == "skip_inner") { uevr::quad_views::CommandListHooks::get().paired().skip_inner.store(value != 0); }
+                }
+            }
+            std::filesystem::remove(path, ec);
+        }
+    }
+
     m_cvar_manager->on_frame();
     handle_keybinds();
 
@@ -9047,6 +9132,8 @@ void VR::on_present() {
         m_last_frame_count = m_render_frame_count;
     }};
 
+    if (get_runtime()->is_openxr()) { m_openxr->choose_shown_frame(); }
+    if (get_runtime()->is_openvr()) { m_openvr->choose_shown_frame(); }
     m_frame_count = get_runtime()->internal_render_frame_count;
     pacing_present.data().domain = m_frame_count >= 0 ? utility::pacing::Domain::uevr_render : utility::pacing::Domain::unknown;
     pacing_present.data().frame = static_cast<uint32_t>(m_frame_count);
@@ -9695,6 +9782,49 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             if (stalker2_native_fix_requires_same_pass_cached()) {
                 m_stalker2_native_stereo_primary_right_eye->draw("Stalker 2: Right Eye as PRIMARY (Native Fix off)");
                 ImGui::TextWrapped("Plain Native Stereo only. Builds the right-eye view as PRIMARY so it does not reuse the left eye's shadow/GI/distortion work.");
+                m_steady_camera->draw("Stalker 2: Steady Camera");
+                ImGui::TextWrapped("The view no longer sways while sprinting, and firing no longer turns it to the side.");
+                m_shared_eyes->draw("Experimental Single-Pass Stereo (both eyes in one draw)");
+                m_quad_views->draw("Experimental Eye-Tracked Quad Views");
+                m_quad_frame_warp->draw("Quad Views: Frame Warp");
+                ImGui::TextWrapped("Much faster. One eye is drawn a frame, the other is made from it and from its own last picture. Needs DLSS.");
+                m_quad_warp_automatic->draw("Quad Views: Frame Warp, Switch by Itself");
+                ImGui::TextWrapped("Draws both sharp areas while your headset's rate holds, and only one eye a frame when it would not. Now: %s.",
+                    !uevr::quad_views::g_warp_automatic.load() ? "not in use" : uevr::quad_views::WarpChoice::get().sharp() ? "both sharp areas drawn" : "one eye a frame");
+                const bool by_itself = m_quad_warp_automatic->value();
+                if (by_itself) { ImGui::BeginDisabled(); }
+                m_quad_both_centres->draw("Quad Views: Frame Warp, Always Draw Both Sharp Areas");
+                if (by_itself) { ImGui::EndDisabled(); }
+                ImGui::TextWrapped("Slower. Only the picture around the sharp areas is made then.");
+                if (auto& recorder = uevr::quad_views::WarpRecorder::get(); m_quad_frame_warp->value()) {
+                    const bool busy = recorder.busy();
+                    if (busy) { ImGui::BeginDisabled(); }
+                    if (ImGui::Button("Record Frame Warp Artifacts")) { recorder.request(uevr::quad_views::WarpRecorder::root(Framework::get_persistent_dir()), std::chrono::seconds{6}); }
+                    if (busy) { ImGui::EndDisabled(); }
+                    ImGui::TextWrapped("For finding faults. Press it, close this menu and make the artifact happen: after 6 seconds, and again 3 seconds later, a few frames are recorded. Takes 1 to 4 GB of disk space.");
+                    if (const auto text = recorder.text(); !text.empty()) { ImGui::TextWrapped("Recording: %s", text.c_str()); }
+                }
+                m_quad_view_size->draw("Quad Views: Sharp Area Size (%)");
+                m_quad_wide_size->draw("Quad Views: Surroundings Resolution (%)");
+                ImGui::TextWrapped("Lower is faster. The first sets how large the sharp area around your gaze is, the second how fine the picture outside it is. While quad views are on, Single-Pass Stereo is not used: they have their own.");
+                ImGui::TextWrapped("%s", m_fake_stereo_hook != nullptr ? m_fake_stereo_hook->get_quad_views_status() : "Default off.");
+                m_quad_outer_level->draw("Quad Views: DLSS Outside the Sharp Area");
+                m_quad_edge_rr->draw("Quad Views: Ray Reconstruction Outside the Sharp Area");
+                ImGui::TextWrapped("The sharp area keeps the level set in the game, DLAA for example. Only levels below the game's have an effect.");
+                m_quad_fast_dlss->draw("Quad Views: Faster DLSS Outside the Sharp Area");
+                m_quad_fast_dlss_all->draw("Quad Views: Faster DLSS Everywhere");
+                ImGui::TextWrapped("Uses NVIDIA's older and faster DLSS model. Everywhere is faster still, but the sharp area gets a little softer.");
+                if (auto& test = uevr::quad_views::SpeedTest::get(); test.running()) {
+                    ImGui::TextWrapped("%s", test.text().c_str());
+                } else {
+                    if (ImGui::Button("Speed Test (1 minute)")) { test.request(); }
+                    ImGui::TextWrapped("Shows what a frame waits for. Press it, close this menu, look at one spot and keep still. The picture may flicker as it switches things. Your settings stay as they are.");
+                    if (const auto text = test.text(); !text.empty()) { ImGui::TextWrapped("%s", text.c_str()); }
+                }
+                m_lens_mask->draw("Skip What the Lenses Hide");
+                m_lens_mask_size->draw("Visible Circle Size (%)");
+                ImGui::TextWrapped("For Single-Pass Stereo; quad views gain nothing from it. The corners your headset never shows are not drawn. The shape comes from the headset. If it gives none, a circle is used: make it larger if you see black corners or a bright rim.");
+                m_count_view_draws->draw("Log Draw Calls per View");
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");
                 ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix and OpenXR double-wide only. Requires a validated render/RHI transaction; otherwise retains the existing path. Owned pair reuse is bounded to three frames/100 ms and costs additional GPU memory/bandwidth.");
                 m_stalker2_sharpen_priority->draw("Experimental Stalker 2 Sharpening Priority");
@@ -11134,6 +11264,11 @@ Vector2f VR::get_joystick_axis(vr::VRInputValueHandle_t handle) const {
 
 Vector2f VR::get_left_stick_axis() const {
     return get_joystick_axis(get_left_joystick());
+}
+
+bool VR::is_steady_camera_enabled() const {
+    static const bool this_game = is_stalker2_executable_cached();
+    return this_game && m_steady_camera->value() && uevr::quad_views::g_test_steady.load() && !is_using_2d_screen();
 }
 
 Vector2f VR::get_right_stick_axis() const {

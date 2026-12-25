@@ -1081,6 +1081,17 @@ void CVarManager::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
 
     UEVR_PERF_SCOPE("CVarManager.console_script+runtime_cvars");
 
+    // Automated tests: console commands from a file, which is removed once read.
+    static const auto* test_dir = _wgetenv(L"UEVR_TEST_DIR");
+    if (static uint32_t test_frame{}; test_dir != nullptr && ++test_frame % 10 == 0) {
+        const auto path = std::filesystem::path{test_dir} / "console.txt";
+        std::error_code ec{};
+        if (std::filesystem::exists(path, ec)) {
+            execute_console_script(engine, "console.txt");
+            std::filesystem::remove(path, ec);
+        }
+    }
+
     if (m_should_execute_console_script) {
         execute_console_script(engine, user_script_txt_name.data());
         m_should_execute_console_script = false;

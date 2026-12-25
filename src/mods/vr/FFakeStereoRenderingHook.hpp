@@ -49,6 +49,7 @@ struct Binding;
 #include "NativeFrameDiagnostics.hpp"
 #include "ParadoxDriveRHI.hpp"
 #include "Stalker2NativePolicy.hpp"
+#include "QuadViews.hpp"
 #include "UE57SlateSymbols.hpp"
 #include "utility/NascarHookCompatibility.hpp"
 
@@ -1171,6 +1172,10 @@ public:
     }
 
     bool is_in_viewport_client_draw() const;
+    const char* get_quad_views_status() const;
+    // What a frame drawn as four views looked like, for the compositor. Nothing for an ordinary frame.
+    std::optional<uevr::quad_views::DrawnFrame> get_quad_views_frame(uint32_t frame) const;
+    void set_quad_views_compositor_ready(bool ready);
 
     bool is_ignoring_next_viewport_draw() const {
         return m_ignore_next_viewport_draw;

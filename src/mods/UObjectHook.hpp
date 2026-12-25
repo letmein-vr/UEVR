@@ -285,9 +285,9 @@ private:
     size_t detach_non_persistent_motion_controller_states();
     size_t detach_stalker2_bulk_scene_component_states();
     void update_motion_controller_components(
-        const glm::vec3& hmd_location, const glm::vec3& hmd_euler,
-        const glm::vec3& left_hand_location, const glm::vec3& left_hand_euler,
-        const glm::vec3& right_hand_location, const glm::vec3& right_hand_euler);
+        const glm::dvec3& hmd_location, const glm::vec3& hmd_euler,
+        const glm::dvec3& left_hand_location, const glm::vec3& left_hand_euler,
+        const glm::dvec3& right_hand_location, const glm::vec3& right_hand_euler);
 
     static void* add_object(void* rcx, void* rdx, void* r8, void* r9, void* stack1, void* stack2, void* stack3, void* stack4);
     static void* destructor(sdk::UObjectBase* object, void* rdx, void* r8, void* r9);

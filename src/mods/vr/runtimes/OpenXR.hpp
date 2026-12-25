@@ -24,6 +24,8 @@
 
 #include <sdk/Math.hpp>
 
+#include "../FrameLock.hpp"
+#include "../HiddenArea.hpp"
 #include "Mod.hpp"
 #include "../DispatchMovieOpenXR.hpp"
 #include "../ControllerTouchBindings.hpp"
@@ -271,6 +273,14 @@ public:
 
     std::unordered_set<std::string> enabled_extensions{};
 
+    // What each lens shows. The hidden mesh stays empty until the headset gives one, which may be never.
+    uevr::quad_views::EyeLens get_eye_lens(uint32_t eye) const;
+    void ask_for_hidden_mesh();
+    mutable std::mutex lens_mtx{};
+    std::array<std::vector<float>, 2> hidden_mesh{};
+    uint32_t hidden_mesh_asks{};
+    std::chrono::steady_clock::time_point next_hidden_mesh_ask{};
+
     std::vector<XrViewConfigurationView> view_configs{};
     std::unordered_map<uint32_t, Swapchain> swapchains{}; // SwapchainIndex -> Swapchain
     std::atomic_uint32_t cached_swapchain_count{};
@@ -319,6 +329,12 @@ public:
 
     static constexpr auto QUEUE_SIZE = 6;
     std::array<PipelineState, QUEUE_SIZE> pipeline_states{};
+
+    // See FrameLock.hpp. All under sync_assignment_mtx.
+    static bool frame_lock_active();
+    void choose_shown_frame(); // On the presenting thread, before anything asks which frame it shows.
+    uevr::frame_lock::Queue frame_lock{};
+    uint32_t waited_frame{}; // The frame that the newest xrWaitFrame answered for.
 
     auto get_stage_view(uint32_t frame_count) {
         std::scoped_lock _{ this->sync_assignment_mtx };

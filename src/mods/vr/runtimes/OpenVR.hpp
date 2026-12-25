@@ -4,6 +4,8 @@
 #include <openvr.h>
 
 #include "VRRuntime.hpp"
+#include "../FrameLock.hpp"
+#include "../SteamVrFrame.hpp"
 
 namespace runtimes {
 struct OpenVR final : public VRRuntime {
@@ -53,6 +55,18 @@ struct OpenVR final : public VRRuntime {
     }
 
     vr::HmdMatrix34_t get_pose_for_submit();
+
+    // What each lens shows; not usable before SteamVR was asked.
+    uevr::quad_views::EyeLens get_eye_lens(uint32_t eye) const;
+
+    // See FrameLock.hpp. All under pose_mtx.
+    void choose_shown_frame(); // On the presenting thread, before anything asks which frame it shows.
+    uevr::frame_lock::Queue frame_lock{};
+    uint32_t waited_frame{};   // The frame that the newest answer of SteamVR is for.
+    uint32_t submitted_frame{};
+    float display_period{};
+    std::array<uint64_t, 4> frames_by_lead{}; // None known, 0, 1, more.
+    std::mutex wait_mtx{};
 
     void on_device_reset() override {
         std::unique_lock _{ this->pose_mtx };

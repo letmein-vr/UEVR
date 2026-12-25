@@ -230,6 +230,38 @@ add_test(NAME steam-frame-input-tests COMMAND steam-frame-input-tests "${CMAKE_C
 set_tests_properties(steam-frame-input-tests PROPERTIES TIMEOUT 30)
 """
 
+[target.quad-views-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/QuadViewsTests.cpp"]
+include-directories = ["src/", "dependencies/openvr/headers"]
+compile-features = ["cxx_std_23"]
+cmake-after = """
+add_test(NAME quad-views-tests COMMAND quad-views-tests)
+set_tests_properties(quad-views-tests PROPERTIES TIMEOUT 30)
+"""
+
+[target.quad-views-d3d12-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/QuadViewsD3D12Tests.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["d3d12", "dxgi", "d3dcompiler"]
+cmake-after = """
+add_test(NAME quad-views-d3d12-tests COMMAND quad-views-d3d12-tests composite)
+add_test(NAME quad-views-d3d12-warp-tests COMMAND quad-views-d3d12-tests warp)
+set_tests_properties(quad-views-d3d12-tests quad-views-d3d12-warp-tests PROPERTIES TIMEOUT 90)
+"""
+
+[target.warp-replay]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/WarpReplay.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["d3d12", "dxgi"]
+
 [target.stock-frame-migration-tests]
 condition = "compatibility-policy-tests"
 type = "executable"

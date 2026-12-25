@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ScriptGcPacer.hpp"
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -74,6 +75,7 @@ private:
     std::shared_ptr<ScriptContext> m_context{nullptr};
 
     GarbageCollectionData m_gc_data{};
+    ScriptGcPacer m_gc_pacer{};
     bool m_is_main_state;
 };
 }

@@ -40,6 +40,14 @@ call :CompileShader bl4_reticle_key vs SpriteVertexShader
 call :CompileShader bl4_reticle_key ps SpritePixelShaderExtract
 call :CompileShader bl4_reticle_key ps SpritePixelShaderRemove
 call :CompileShader bl4_reticle_key ps SpritePixelShaderHudEdge
+call :CompileShader quad_views_composite vs CompositeVertexShader
+call :CompileShader quad_views_composite ps CompositePixelShader
+call :CompileShader quad_views_warp vs SeedVertexShader
+call :CompileShader quad_views_warp ps SeedPixelShader
+call :CompileShader quad_views_warp vs WarpVertexShader
+call :CompileShader quad_views_warp ps WarpPixelShader
+call :CompileShader quad_views_warp cs DepthComputeShader
+call :CompileShader quad_views_warp cs MoveComputeShader
 
 if %error% == 0 (
     echo Shaders compiled ok

@@ -38,12 +38,18 @@
 
 #include "d3d12/DirectXTK.hpp"
 
+#include "QuadViewGaze.hpp"
 #include "D3D12Component.hpp"
 #include "NativeOpenXRArrayD3D12.hpp"
 #include "NativeOpenXRSubmitGuard.hpp"
 #include "GalacticRacerRenderTargets.hpp"
 #include "PhantomBladeZeroNative.hpp"
 #include "UE58NativeFix.hpp"
+#include "CommandListHooks.hpp"
+#include "CpuTimes.hpp"
+#include "GpuTimes.hpp"
+#include "WarpChoice.hpp"
+#include "GpuProfiler.hpp"
 #include "UE59D3D12PresentState.hpp"
 #include "DispatchMovie.hpp"
 #include "DispatchMovieD3D12.hpp"
@@ -2081,6 +2087,79 @@ d3d12::TextureContext* D3D12Component::render_dune_hmd_mono_scene_texture(
     return &m_dune_hmd_mono_scene_tex;
 }
 
+static void log_view_draws(bool wanted) {
+    constexpr uint32_t FRAMES = 300;
+    auto& hooks = uevr::quad_views::CommandListHooks::get();
+    auto& counters = hooks.counters();
+    if (!wanted) {
+        if (counters.enabled()) { counters.set_enabled(false); }
+        return;
+    }
+    if (!counters.enabled()) {
+        static bool failed{};
+        if (failed) { return; }
+        const auto& hook = g_framework->get_d3d12_hook();
+        failed = hook == nullptr || !hooks.install(hook->get_device());
+        SPDLOG_INFO("[ViewDraws] {}", failed ? "Could not hook the command lists" : "Counting");
+        if (!failed) { counters.set_enabled(true); }
+        return;
+    }
+    if (counters.end_frame() < FRAMES) { return; }
+    const auto report = counters.take();
+    const auto per_frame = [&](uint64_t n) { return double(n) / report.frames; };
+    SPDLOG_INFO("[ViewDraws] Calls per frame over {} frames, by viewport. Without a viewport: {:.1f}", report.frames, per_frame(report.unassigned));
+    for (size_t i = 0; i < report.views.size() && i < 24; ++i) {
+        const auto& v = report.views[i];
+        SPDLOG_INFO("[ViewDraws]   {},{} {}x{}: draw {:.1f} indirect {:.1f} mesh {:.1f}", v.x, v.y, v.w, v.h, per_frame(v.draws), per_frame(v.indirect), per_frame(v.mesh));
+    }
+}
+
+void D3D12Component::composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_RESOURCE_STATES state, UINT backbuffer_index) {
+    auto* const hook = vr->m_fake_stereo_hook.get();
+    if (hook == nullptr) { return; }
+
+    const auto presented = m_quad_view_order.next((uint32_t)vr->m_render_frame_count, (uint32_t)vr->m_frame_count);
+    if (presented) { uevr::quad_views::g_last_presented.store(*presented); }
+    if (uevr::quad_views::g_test_move_trace.load() > 0) { SPDLOG_INFO("[MoveTrace] present {} (new {}), begun {}, thread {}", presented.value_or(0), presented.has_value(), vr->m_frame_count, GetCurrentThreadId()); }
+    // The count is late now and then. The compositor itself sees whether the picture is done, so a repeat costs nothing but time.
+    const auto candidate = presented ? presented : m_quad_view_order.following();
+    const auto drawn = candidate ? hook->get_quad_views_frame(*candidate) : std::nullopt;
+    if (!drawn && !vr->is_quad_views_requested()) { return; }
+
+    const auto desc = scene->GetDesc();
+    const bool is_stereo_target = desc.Width == (uint64_t)vr->get_hmd_width() * 2 && desc.Height == vr->get_hmd_height();
+
+    // Ready before the first frame is drawn as four views: until then the hook keeps drawing two.
+    if (is_stereo_target && !m_quad_view_compositor.ready_for(scene)) {
+        for (auto& commands : m_quad_view_commands) { commands.wait(INFINITE); }
+        const auto format = concrete_color_view_format_for_resource(desc.Format);
+        bool ready = format && m_quad_view_compositor.setup(g_framework->get_d3d12_hook()->get_device(), scene, *format);
+        for (auto& commands : m_quad_view_commands) {
+            ready = ready && (commands.ready() || commands.setup(L"Quad Views Composite"));
+        }
+        if (!ready) { m_quad_view_compositor.reset(); }
+        SPDLOG_INFO("[QuadViews] Compositor {} for {}x{} format {}", ready ? "ready" : "could not be set up", desc.Width, desc.Height, (uint32_t)desc.Format);
+    }
+
+    const bool ready = is_stereo_target && m_quad_view_compositor.ready_for(scene);
+    hook->set_quad_views_compositor_ready(ready);
+    if (!drawn) { return; }
+
+    auto& commands = m_quad_view_commands[backbuffer_index % m_quad_view_commands.size()];
+    if (!ready || !commands.wait(INFINITE)) {
+        SPDLOG_ERROR_EVERY_N_SEC(1, "[QuadViews] Frame {} could not be composited", drawn->frame);
+        return;
+    }
+    std::scoped_lock lock{commands.mtx};
+    m_quad_view_compositor.set_tint(uevr::quad_views::g_test_warp_tint.load(std::memory_order_relaxed));
+    if (m_quad_view_compositor.record(commands.cmd_list.Get(), *drawn, state)) {
+        commands.has_commands = true;
+        commands.execute();
+    } else {
+        SPDLOG_ERROR_EVERY_N_SEC(1, "[QuadViews] Frame {} does not match the target", drawn->frame);
+    }
+}
+
 vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     utility::pacing::ScopedEvent pacing_frame{utility::pacing::Stage::d3d12_frame,
         vr->get_frame_count() >= 0 ? utility::pacing::Domain::uevr_render : utility::pacing::Domain::unknown,
@@ -2367,8 +2446,80 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         scene_source_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     }
 
+    log_view_draws(vr->is_counting_view_draws());
+    if (backbuffer != real_backbuffer) {
+        composite_quad_views(vr, backbuffer.Get(), scene_source_state, swapchain->GetCurrentBackBufferIndex());
+    }
+
     const auto is_same_frame = m_last_rendered_frame > 0 && m_last_rendered_frame == vr->m_render_frame_count;
     m_last_rendered_frame = vr->m_render_frame_count;
+
+    if (!is_same_frame && vr->m_fake_stereo_hook != nullptr) {
+        using uevr::quad_views::CpuTimes;
+        const bool quad_views = vr->m_fake_stereo_hook->get_quad_views_frame((uint32_t)vr->m_render_frame_count).has_value();
+        // The render thread is only timed in Stalker 2 with Native Stereo Fix off, which is where quad views can run.
+        if (const auto report = CpuTimes::get().present(quad_views); report && report->threads[CpuTimes::RENDER] > 0) {
+            SPDLOG_INFO("[CpuTimes] Quad views {}: {:.1f} ms between frames. CPU per frame: game thread {:.1f} ms, render thread {:.1f} ms, presenting thread {:.1f} ms, all threads {:.1f} ms ({} frames)",
+                report->quad_views ? "on" : "off", report->interval, report->threads[CpuTimes::GAME], report->threads[CpuTimes::RENDER],
+                report->threads[CpuTimes::PRESENT], report->process, report->frames);
+        }
+
+        uevr::quad_views::GpuProfiler::get().mark('P', (uint64_t)vr->m_render_frame_count);
+        if (uevr::quad_views::GpuProfiler::get().on_present(g_framework->get_d3d12_hook()->get_device(), g_framework->get_d3d12_hook()->get_command_queue())) { SPDLOG_INFO("[Test] The graphics card's steps are written"); }
+
+        if (uevr::quad_views::SpeedTest::get().frame(std::chrono::steady_clock::now(), [] {
+                const auto now = uevr::quad_views::GpuTimes::get().sample(g_framework->get_d3d12_hook()->get_device()->GetAdapterLuid());
+                return now ? uevr::quad_views::SpeedTest::Card{now->running_ms, now->all_ms} : uevr::quad_views::SpeedTest::Card{};
+            })) { SPDLOG_INFO("[SpeedTest] {}", uevr::quad_views::SpeedTest::get().text()); }
+
+        // Frame warp: both sharp areas or one eye, whichever holds the headset's rate. Not while the speed test measures.
+        {
+            auto& choice = uevr::quad_views::WarpChoice::get();
+            static bool used{};
+            const auto shown = vr->m_fake_stereo_hook->get_quad_views_frame((uint32_t)vr->m_render_frame_count);
+            const bool use = uevr::quad_views::g_warp_automatic.load() && shown && shown->eye && !uevr::quad_views::SpeedTest::get().running();
+            if (use) {
+                LARGE_INTEGER at{}, per_second{};
+                QueryPerformanceCounter(&at);
+                QueryPerformanceFrequency(&per_second);
+                const double period = vr->get_runtime()->is_openxr() ? double(vr->m_openxr->frame_state.predictedDisplayPeriod) / 1e6 : vr->m_openvr != nullptr ? double(vr->m_openvr->display_period) * 1000 : 0;
+                if (const auto card = uevr::quad_views::GpuTimes::get().sample(g_framework->get_d3d12_hook()->get_device()->GetAdapterLuid())) {
+                    static bool stood_in{};
+                    if (std::exchange(stood_in, card->stands_in) != card->stands_in) { SPDLOG_INFO("[WarpChoice] The graphics card's time for this program {}", card->stands_in ? "stopped counting: every program's is used instead" : "counts again"); }
+                    if (const auto change = choice.frame(double(at.QuadPart) * 1000.0 / double(per_second.QuadPart), card->running_ms, period)) {
+                        using Why = uevr::quad_views::WarpChoice::Why;
+                        SPDLOG_INFO("[WarpChoice] {}: {}. Graphics card {:.1f} ms a frame, limit {:.1f} of {:.1f} ms", change->sharp ? "Both sharp areas" : "One eye a frame",
+                            change->why == Why::LATE ? "frames came late" : change->why == Why::FULL ? "the graphics card was nearly full" : "there is room", change->busy, change->limit, change->period);
+                    }
+                }
+            } else if (used && !uevr::quad_views::g_warp_automatic.load()) { choice.reset(); }
+            used = use;
+        }
+
+        // The graphics card: every frame just after quad views are switched, then every ten seconds.
+        static bool last_quad{};
+        static uint32_t detailed{}, frames{};
+        static LARGE_INTEGER last_time{};
+        static double last_running{};
+        LARGE_INTEGER now{}, frequency{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&frequency);
+        const auto elapsed = double(now.QuadPart - last_time.QuadPart) * 1000.0 / double(frequency.QuadPart);
+        if (std::exchange(last_quad, quad_views) != quad_views) { detailed = 40; }
+        ++frames;
+        if (detailed > 0 || elapsed > 10000.0) {
+            if (const auto gpu = uevr::quad_views::GpuTimes::get().sample(g_framework->get_d3d12_hook()->get_device()->GetAdapterLuid())) {
+                if (last_time.QuadPart != 0) {
+                    SPDLOG_INFO("[GpuTimes] Quad views {}: {:.1f} ms between frames, graphics card busy {:.1f} ms per frame; its memory {} of {} MB, {} MB in shared memory ({} frames)",
+                        quad_views ? "on" : "off", elapsed / frames, (gpu->running_ms - last_running) / frames, gpu->used >> 20, gpu->budget >> 20, gpu->shared >> 20, frames);
+                }
+                last_running = gpu->running_ms;
+            }
+            last_time = now;
+            frames = 0;
+            if (detailed > 0) { --detailed; }
+        }
+    }
 
     const auto is_actually_afr = vr->is_using_afr();
     const auto is_afr = !is_same_frame && vr->is_using_afr();
@@ -6581,6 +6732,11 @@ void D3D12Component::on_reset(VR* vr) {
         screen.reset();
     }
 
+    for (auto& commands : m_quad_view_commands) {
+        commands.reset();
+    }
+    m_quad_view_compositor.reset();
+
     m_openvr.ui_tex.reset();
     m_game_ui_tex.reset();
     reset_ue58_converted_ui_textures();
@@ -8362,7 +8518,7 @@ bool D3D12Component::OpenXR::copy(
         } else {
             XrSwapchainImageWaitInfo wait_info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
             wait_info.timeout = XR_INFINITE_DURATION;
-            result = xrWaitSwapchainImage(swapchain.handle, &wait_info);
+            result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_image{uevr::quad_views::SpeedTest::WAIT_IMAGE}; return xrWaitSwapchainImage(swapchain.handle, &wait_info); }();
 
             if (result != XR_SUCCESS) {
                 spdlog::error("[VR] xrWaitSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
