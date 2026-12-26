@@ -6309,6 +6309,30 @@ uint32_t make_dlss(ID3D12GraphicsCommandList* list, int feature, uevr::quad_view
 
 // The frame warp needs the depth of every view, and here it comes by.
 safetyhook::InlineHook g_run_dlss_hook{};
+// OFXR-Bridge drops every picture that comes without its camera. When the count of presented frames is out of step with what is
+// being recorded, the camera of the nearest frame is told instead: two frames apart it hardly differs. Nothing without quad views.
+std::optional<uevr::quad_views::DrawnFrame> nearest_drawn(uint32_t frame) {
+    static uint32_t s_newest{};
+    static std::chrono::steady_clock::time_point s_since{};
+    static uint64_t s_times{};
+    std::scoped_lock lock{g_drawn_mutex};
+    const uevr::quad_views::DrawnFrame *newest{}, *nearest{};
+    const auto apart = [&](const uevr::quad_views::DrawnFrame& d) { return std::abs(int32_t(d.frame - frame)); };
+    for (const auto& d : g_drawn) {
+        if (!d) { continue; }
+        if (newest == nullptr || int32_t(d->frame - newest->frame) > 0) { newest = &*d; }
+        if (nearest == nullptr || apart(*d) < apart(*nearest)) { nearest = &*d; }
+    }
+    if (newest == nullptr) { return std::nullopt; }
+    const auto now = std::chrono::steady_clock::now();
+    if (newest->frame != s_newest) { s_newest = newest->frame; s_since = now; }
+    if (now - s_since > std::chrono::milliseconds(500)) { return std::nullopt; } // Quad views are not being drawn any more.
+    const auto* const found = apart(*nearest) <= 2 ? nearest : newest;
+    ++s_times;
+    SPDLOG_INFO_EVERY_N_SEC(5, "[BridgeCamera] Frame {} is not known, frame {} taken (newest {}), {} pictures so far", frame, found->frame, newest->frame, s_times);
+    return *found;
+}
+
 uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::quad_views::NgxParameters* parameters, void* progress) {
     // Frame generation (OFXR-Bridge's DLSS-G) comes through here too, on threads and lists of its own: none of our business. Its inputs have other names.
     ID3D12Resource *upscaler_depth{}, *upscaler_motion{};
@@ -6338,12 +6362,17 @@ uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::q
     const auto run = [&] { return uevr::quad_views::call_original<uint32_t>(g_run_dlss_hook, list, instance, parameters, progress); };
     const auto result = [&]() -> uint32_t {
         // All four views drawn: each lies at its place in one large depth, see DepthTap::take.
-        if (!uevr::quad_views::bridge_camera::ready() || parameters == nullptr || !drawn || drawn->eye) { return run(); }
+        if (!uevr::quad_views::bridge_camera::ready() || parameters == nullptr) { return run(); }
+        const auto shown = drawn ? drawn : nearest_drawn(frame);
+        if (!shown || shown->eye) {
+            SPDLOG_INFO_EVERY_N_SEC(5, "[BridgeCamera] No camera for frame {}: {}", frame, shown ? "only one eye drawn" : "no quad views drawn");
+            return run();
+        }
         unsigned int x{}, y{};
         parameters->Get("DLSS.Input.Depth.Subrect.Base.X", &x); parameters->Get("DLSS.Input.Depth.Subrect.Base.Y", &y);
         const auto view = uevr::quad_views::view_of(x != 0 ? 1 : 0, y != 0);
         auto call = run;
-        return uevr::quad_views::bridge_camera::with_camera(drawn->views[view], view, frame, list, [](void* data) -> uint32_t { return (*static_cast<decltype(call)*>(data))(); }, &call);
+        return uevr::quad_views::bridge_camera::with_camera(shown->views[view], view, frame, list, [](void* data) -> uint32_t { return (*static_cast<decltype(call)*>(data))(); }, &call);
     }();
     if (games != nullptr) { parameters->Set("MotionVectors", games); }
     if (result != uevr::quad_views::FastDlssHint::OK) {

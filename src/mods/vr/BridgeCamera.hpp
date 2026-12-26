@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <safetyhook.hpp>
 #include <spdlog/spdlog.h>
+#include "../../utility/Logging.hpp"
 #include "QuadViewGaze.hpp"
 #include "CallOriginal.hpp"
 #include "QuadViews.hpp"
@@ -99,7 +100,8 @@ inline bool fill(Constants& out, const WarpView& view) {
 // Runs `run` once, with the camera of `view` told to the bridge around it.
 inline uint32_t with_camera(const WarpView& view, uint32_t index, uint32_t frame, void* list, uint32_t (*run)(void*), void* data) {
     Constants values{};
-    if (!ready() || t_call != nullptr || !fill(values, view)) { return run(data); }
+    if (!ready() || t_call != nullptr) { return run(data); }
+    if (!fill(values, view)) { SPDLOG_INFO_EVERY_N_SEC(5, "[BridgeCamera] View {} of frame {} has no usable lens", index, frame); return run(data); }
     const Token token{frame};
     Viewport viewport{}; viewport.value = 0x51560000u + index;
     Call call{&token, run, data};
