@@ -256,6 +256,7 @@ public:
         const auto eye = eye_of(view);
         m_views[view] = {m_pose[eye], whole, m_body};
         if (!is_inner(view) || !usable(whole)) { return whole; }
+        if (!m_one_eye) { m_views[view_of(eye, false)] = m_views[view]; } // With both eyes drawn nobody asks for the outer view's, which is the whole one.
         m_window[eye] = m_placer[eye].place(m_layout, tangents_to_pixel(gaze_tangents, whole, m_layout.eye_w, m_layout.eye_h));
         return m_views[view].lens = window_projection(whole, m_window[eye], m_layout.eye_w, m_layout.eye_h);
     }
