@@ -6310,6 +6310,12 @@ uint32_t make_dlss(ID3D12GraphicsCommandList* list, int feature, uevr::quad_view
 // The frame warp needs the depth of every view, and here it comes by.
 safetyhook::InlineHook g_run_dlss_hook{};
 uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::quad_views::NgxParameters* parameters, void* progress) {
+    // Frame generation (OFXR-Bridge's DLSS-G) comes through here too, on threads and lists of its own: none of our business. Its inputs have other names.
+    ID3D12Resource *upscaler_depth{}, *upscaler_motion{};
+    if (parameters == nullptr || parameters->Get("Depth", &upscaler_depth) != uevr::quad_views::FastDlssHint::OK || upscaler_depth == nullptr ||
+        parameters->Get("MotionVectors", &upscaler_motion) != uevr::quad_views::FastDlssHint::OK || upscaler_motion == nullptr) {
+        return uevr::quad_views::call_original<uint32_t>(g_run_dlss_hook, list, instance, parameters, progress);
+    }
     // Pictures are drawn and presented in turn on this thread: this one comes after the last one presented.
     const uint32_t frame = uevr::quad_views::g_last_presented.load() + 1 + uevr::quad_views::g_test_move_lag.load();
     std::optional<uevr::quad_views::DrawnFrame> drawn{};
