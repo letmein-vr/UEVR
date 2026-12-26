@@ -180,6 +180,7 @@
 #include "QuestChecks.hpp"
 #include "RainPicture.hpp"
 #include "CallOriginal.hpp"
+#include "BridgeCamera.hpp"
 #include "SpareMemory.hpp"
 #include "VisibleCheck.hpp"
 #include "FrameArrivalWatch.hpp"
@@ -6328,7 +6329,16 @@ uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::q
     }
     tap.correct.store(uevr::quad_views::g_test_right_movement.load());
     auto* const games = tap.take(list, parameters, drawn);
-    const auto result = uevr::quad_views::call_original<uint32_t>(g_run_dlss_hook, list, instance, parameters, progress);
+    const auto run = [&] { return uevr::quad_views::call_original<uint32_t>(g_run_dlss_hook, list, instance, parameters, progress); };
+    const auto result = [&]() -> uint32_t {
+        // All four views drawn: each lies at its place in one large depth, see DepthTap::take.
+        if (!uevr::quad_views::bridge_camera::ready() || parameters == nullptr || !drawn || drawn->eye) { return run(); }
+        unsigned int x{}, y{};
+        parameters->Get("DLSS.Input.Depth.Subrect.Base.X", &x); parameters->Get("DLSS.Input.Depth.Subrect.Base.Y", &y);
+        const auto view = uevr::quad_views::view_of(x != 0 ? 1 : 0, y != 0);
+        auto call = run;
+        return uevr::quad_views::bridge_camera::with_camera(drawn->views[view], view, frame, list, [](void* data) -> uint32_t { return (*static_cast<decltype(call)*>(data))(); }, &call);
+    }();
     if (games != nullptr) { parameters->Set("MotionVectors", games); }
     if (result != uevr::quad_views::FastDlssHint::OK) {
         // An instance made for another size refuses, and the picture then stands still. New ones come within some frames; if not, the game's own level it is.
@@ -6448,18 +6458,21 @@ float* share_override(sdk::FSceneViewInitOptions* options) {
     return layout != nullptr && layout->view_family ? uevr::quad_views::find_share_override(reinterpret_cast<uint8_t*>(options) + *layout->view_family) : nullptr;
 }
 
+void hook_dlss(const char* why) {
+    static uint32_t tries{};
+    if (g_run_dlss_hook) { return; }
+    if (const auto ngx = GetModuleHandleW(L"_nvngx.dll"); ngx != nullptr && tries++ < 3) {
+        if (auto* const target = GetProcAddress(ngx, "NVSDK_NGX_D3D12_EvaluateFeature"); target != nullptr) { g_run_dlss_hook = safetyhook::create_inline((void*)target, (void*)&run_dlss); }
+        SPDLOG_INFO("[QuadViews] {}: depth from DLSS {}", why, g_run_dlss_hook ? "available" : "not available");
+    }
+}
+
 // Two views a frame: as soon as depth has been coming by for a while.
 bool frame_warp_ready(bool wanted, bool centre) {
     static uint32_t last{}, last_frame{}, steady{};
     auto& tap = uevr::quad_views::DepthTap::get();
     if (!wanted) { tap.want(0); steady = 0; return false; }
-    if (!g_run_dlss_hook) {
-        static uint32_t tries{};
-        if (const auto ngx = GetModuleHandleW(L"_nvngx.dll"); ngx != nullptr && tries++ < 3) {
-            if (auto* const target = GetProcAddress(ngx, "NVSDK_NGX_D3D12_EvaluateFeature"); target != nullptr) { g_run_dlss_hook = safetyhook::create_inline((void*)target, (void*)&run_dlss); }
-            SPDLOG_INFO("[QuadViews] Frame warp: depth from DLSS {}", g_run_dlss_hook ? "available" : "not available");
-        }
-    }
+    hook_dlss("Frame warp");
     tap.want(g_frame.layout().outer_h, centre);
     const auto taken = tap.taken();
     if (taken != last) { last = taken; last_frame = g_frame_count; ++steady; }
@@ -6601,6 +6614,8 @@ bool begin_frame(bool view_states_ready) {
     const int warp = kind != 3 ? kind : uevr::quad_views::WarpChoice::get().sharp() ? 1 : 2;
     const bool active = g_frame.begin(g_frame_count, missing == nullptr, vr->get_hmd_width(), vr->get_hmd_height(), vr->get_quad_view_size(), vr->get_quad_wide_size(),
         g_histories.known() && frame_warp_ready(warp != 0, warp == 2 || kind == 3), warp == 1);
+    // Ours must lie on top of the bridge's own hook there, which comes within 50 ms of the OpenXR instance: wait a while.
+    if (static uint32_t frames{}; active && uevr::quad_views::bridge_camera::ready() && ++frames > 200) { hook_dlss("OFXR-Bridge"); }
     update_edge_denoiser(active && vr->is_edge_ray_reconstruction());
     update_fast_dlss(active ? vr->get_fast_dlss() : uevr::quad_views::FastDlss::NOWHERE);
     update_outer_level(active ? vr->get_quad_outer_level() : 0);

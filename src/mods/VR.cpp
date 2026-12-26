@@ -1,5 +1,6 @@
 #define NOMINMAX
 
+#include "vr/BridgeCamera.hpp"
 #include "vr/QuadViewGaze.hpp"
 #include "vr/NativeOpenXRArrayPolicy.hpp"
 #include "vr/ControllerTouchBindings.hpp"
@@ -3667,6 +3668,7 @@ std::optional<std::string> VR::initialize_openxr() {
             }
         }
 
+        uevr::quad_views::bridge_camera::install(); // Before OFXR-Bridge is loaded.
         result = xrCreateInstance(&instance_create_info, &m_openxr->instance);
         if (ktjl_factory_repair && ktjl_factory_repair->retry_after_failure(
                 static_cast<int32_t>(result), m_openxr->instance == XR_NULL_HANDLE)) {

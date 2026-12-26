@@ -2002,6 +2002,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/Borderlands4ReticleLayer.hpp"
 	"src/mods/vr/Borderlands4Slate.hpp"
 	"src/mods/vr/BreathedgeInventoryPolicy.hpp"
+	"src/mods/vr/BridgeCamera.hpp"
 	"src/mods/vr/CVarDiagnostics.hpp"
 	"src/mods/vr/CVarExistingPriority.hpp"
 	"src/mods/vr/CVarManager.hpp"

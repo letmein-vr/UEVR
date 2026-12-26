@@ -42,7 +42,7 @@ inline std::atomic<bool> g_test_share_sun{true}; // One set of sun shadows for b
 // Our last step on the game's queue: 0 never, 1 while the desktop window shows no picture. With one it must not: a window's image
 // may only be drawn into on the queue that presents it, else Windows takes the device away.
 inline std::atomic<int> g_test_games_queue{0};
-inline std::atomic<bool> g_test_one_shadow_pass{true}; // Shadow maps drawn in one pass instead of two.
+inline std::atomic<bool> g_test_one_shadow_pass{false}; // Shadow maps drawn in one pass instead of two. Off: not measured with a scope up yet.
 inline std::atomic<bool> g_test_side_reflections{true}; // Reflections on the card's compute queue.
 inline std::atomic<bool> g_test_hair_once{true}; // The hair's round of lights does not draw the ordinary sun shadow again.
 inline std::atomic<bool> g_test_outer_lumen{true};   // The outer views get cheaper indirect light.
