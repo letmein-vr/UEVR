@@ -86,7 +86,7 @@ inline bool fill(Constants& out, const WarpView& view) {
     for (int i = 0; i < 16; ++i) { out.to_previous[i] = out.from_previous[i] = std::numeric_limits<float>::quiet_NaN(); } // Not known here: the movement holds it all.
     const auto axes = axes_of(view.pose.rotation);
     for (int i = 0; i < 3; ++i) { out.position[i] = float(view.pose.location[i]); out.forward[i] = float(axes[0][i]); out.right[i] = float(axes[1][i]); out.up[i] = float(axes[2][i]); }
-    out.near_z = float(near_z); out.far_z = 0; out.fov = float(2 * std::atan(1 / b)); out.aspect = float(b / a);
+    out.near_z = float(near_z); out.far_z = float(near_z * 10000); /* None in truth, but the bridge refuses that; its own value for UEVR. */ out.fov = float(2 * std::atan(1 / b)); out.aspect = float(b / a);
     return true;
 }
 // Runs `run` once, with the camera of `view` told to the bridge around it.
