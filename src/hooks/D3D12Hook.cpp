@@ -12,6 +12,7 @@
 #include <utility/RTTI.hpp>
 #include <utility/String.hpp>
 
+#include "../mods/vr/CrashRecord.hpp"
 #include "WindowFilter.hpp"
 #include "Framework.hpp"
 #include "mods/GameSpecific.hpp"
@@ -881,6 +882,7 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
 
             if (result != S_OK) {
                 spdlog::error("Present failed: {:x}", result);
+                uevr::crash_record::write_once(swap_chain);
             }
 
             return result;
@@ -968,6 +970,7 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
 
         if (result != S_OK) {
             spdlog::error("Present failed: {:x}", result);
+            uevr::crash_record::write_once(swap_chain);
         }
     } else {
         d3d12->m_ignore_next_present = false;

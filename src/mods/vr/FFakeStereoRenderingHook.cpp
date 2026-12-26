@@ -6552,7 +6552,8 @@ bool begin_frame(bool view_states_ready) {
     if (vr != nullptr && vr->is_using_native_stereo() && stalker2_is_ue554_dx12_runtime()) {
         install_shared_distance_field(); // Two views gain from it as well.
     }
-    set_no_frame_generation(vr != nullptr && vr->is_hmd_active() && stalker2_is_ue554_dx12_runtime());
+    // With OFXR-Bridge the player may want it: then the setting stays as the game has it.
+    set_no_frame_generation(vr != nullptr && vr->is_hmd_active() && stalker2_is_ue554_dx12_runtime() && !uevr::quad_views::bridge_camera::ready());
     set_no_depth_of_field(vr != nullptr && vr->is_hmd_active() && stalker2_is_ue554_dx12_runtime());
     set_one_frame_ahead(vr != nullptr && vr->is_hmd_active() && stalker2_is_ue554_dx12_runtime() && runtimes::OpenXR::frame_lock_active());
     const bool both_eyes = vr != nullptr && vr->is_shared_eyes_requested() && !vr->is_quad_views_requested() && stalker2_is_ue554_dx12_runtime() &&
