@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <safetyhook.hpp>
 #include <spdlog/spdlog.h>
+#include "QuadViewGaze.hpp"
 #include "CallOriginal.hpp"
 #include "QuadViews.hpp"
 
@@ -73,6 +74,12 @@ inline void install() {
     if (g_set == nullptr || g_run == nullptr) { return; }
     g_constants = safetyhook::create_inline(g_set, (void*)&on_constants);
     g_evaluate = safetyhook::create_inline(g_run, (void*)&on_evaluate);
+    if (ready()) {
+        // DLSS-G resets the card after a few pictures with quad views, with the compute queue's work left undone (cause not proven).
+        // So with the bridge that queue gets only what the game itself gives it, and each view runs its own materials.
+        g_test_side_reflections.store(false);
+        g_test_merge_materials.store(false);
+    }
     SPDLOG_INFO("[BridgeCamera] OFXR-Bridge is on: the cameras of the four views {}", ready() ? "will be passed on" : "cannot be passed on");
 }
 
