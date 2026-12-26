@@ -40,6 +40,39 @@ struct PipelineRecipe {
     DXGI_SAMPLE_DESC sample{1, 0};
 };
 
+// Takes a shader apart, has it changed and puts it together again. One per thread.
+struct ShaderPatcher {
+    template <class T> using Com = Microsoft::WRL::ComPtr<T>;
+    Com<IDxcCompiler3> compiler{};
+    Com<IDxcAssembler> assembler{};
+    Com<IDxcValidator> validator{};
+    Com<IDxcUtils> utils{};
+    bool make(DxcCreateInstanceProc create) {
+        return SUCCEEDED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) && SUCCEEDED(create(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler))) &&
+            SUCCEEDED(create(CLSID_DxcValidator, IID_PPV_ARGS(&validator))) && SUCCEEDED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)));
+    }
+    // The changed shader; `code` itself when nothing had to change. Empty: `error` says why not.
+    template <class Change> std::string patch(const std::string& code, std::string& error, Change&& change) {
+        const DxcBuffer in{code.data(), code.size(), 0};
+        Com<IDxcResult> result{};
+        Com<IDxcBlobUtf8> text{};
+        if (FAILED(compiler->Disassemble(&in, IID_PPV_ARGS(&result))) || FAILED(result->GetOutput(DXC_OUT_DISASSEMBLY, IID_PPV_ARGS(&text), nullptr)) || text == nullptr) { error = "not readable"; return {}; }
+        dxil::CameraPatch patched{};
+        try { patched = change(std::string_view{text->GetStringPointer(), text->GetStringLength()}); } catch (const std::exception&) { error = "unexpected shader"; return {}; }
+        if (patched.error != nullptr) { error = patched.error; return {}; }
+        if (patched.reads == 0) { return code; }
+        Com<IDxcBlobEncoding> source{};
+        Com<IDxcOperationResult> step{};
+        Com<IDxcBlob> made{};
+        HRESULT status{E_FAIL};
+        if (FAILED(utils->CreateBlob(patched.text.data(), UINT32(patched.text.size()), DXC_CP_UTF8, &source)) || FAILED(assembler->AssembleToContainer(source.Get(), &step)) ||
+            FAILED(step->GetStatus(&status)) || FAILED(status) || FAILED(step->GetResult(&made))) { error = "not assembled"; return {}; }
+        status = E_FAIL;
+        if (FAILED(validator->Validate(made.Get(), DxcValidatorFlags_InPlaceEdit, &step)) || FAILED(step->GetStatus(&status)) || FAILED(status)) { error = "not valid"; return {}; }
+        return {static_cast<const char*>(made->GetBufferPointer()), made->GetBufferSize()};
+    }
+};
+
 class PipelineTwins {
 public:
     // Finds the recipe of one of the game's pipelines; called on the worker threads, one at a time.
@@ -118,37 +151,6 @@ private:
     struct Job { Slot* slot{}; ID3D12PipelineState* pipeline{}; ID3D12RootSignature* root{}; };
     template <class T> using Com = Microsoft::WRL::ComPtr<T>;
 
-    struct Compiler {
-        Com<IDxcCompiler3> compiler{};
-        Com<IDxcAssembler> assembler{};
-        Com<IDxcValidator> validator{};
-        Com<IDxcUtils> utils{};
-        bool make(DxcCreateInstanceProc create) {
-            return SUCCEEDED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) && SUCCEEDED(create(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler))) &&
-                SUCCEEDED(create(CLSID_DxcValidator, IID_PPV_ARGS(&validator))) && SUCCEEDED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)));
-        }
-        // The shader for two views; `code` itself when it does not read the camera. Empty: `error` says why not.
-        std::string patch(const std::string& code, std::string& error) {
-            const DxcBuffer in{code.data(), code.size(), 0};
-            Com<IDxcResult> result{};
-            Com<IDxcBlobUtf8> text{};
-            if (FAILED(compiler->Disassemble(&in, IID_PPV_ARGS(&result))) || FAILED(result->GetOutput(DXC_OUT_DISASSEMBLY, IID_PPV_ARGS(&text), nullptr)) || text == nullptr) { error = "not readable"; return {}; }
-            dxil::CameraPatch patched{};
-            try { patched = dxil::patch_camera_reads({text->GetStringPointer(), text->GetStringLength()}); } catch (const std::exception&) { error = "unexpected shader"; return {}; }
-            if (patched.error != nullptr) { error = patched.error; return {}; }
-            if (patched.reads == 0) { return code; }
-            Com<IDxcBlobEncoding> source{};
-            Com<IDxcOperationResult> step{};
-            Com<IDxcBlob> made{};
-            HRESULT status{E_FAIL};
-            if (FAILED(utils->CreateBlob(patched.text.data(), UINT32(patched.text.size()), DXC_CP_UTF8, &source)) || FAILED(assembler->AssembleToContainer(source.Get(), &step)) ||
-                FAILED(step->GetStatus(&status)) || FAILED(status) || FAILED(step->GetResult(&made))) { error = "not assembled"; return {}; }
-            status = E_FAIL;
-            if (FAILED(validator->Validate(made.Get(), DxcValidatorFlags_InPlaceEdit, &step)) || FAILED(step->GetStatus(&status)) || FAILED(status)) { error = "not valid"; return {}; }
-            return {static_cast<const char*>(made->GetBufferPointer()), made->GetBufferSize()};
-        }
-    };
-
     template <class T, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE K> struct alignas(void*) Part { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{K}; T value{}; };
     struct Stream {
         Part<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> root;
@@ -167,7 +169,7 @@ private:
         Part<D3D12_VIEW_INSTANCING_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING> views;
     };
 
-    std::string make(Compiler& compiler, const Job& job, ID3D12PipelineState** out) {
+    std::string make(ShaderPatcher& compiler, const Job& job, ID3D12PipelineState** out) {
         std::optional<PipelineRecipe> recipe{};
         for (int tries = 0; tries < 8 && !recipe && !m_stop; ++tries) { // The engine may not have finished adding it.
             if (tries > 0) { Sleep(100); }
@@ -179,7 +181,7 @@ private:
         std::string error{};
         const auto shader = [&](const std::string& code) -> const std::string* {
             { std::scoped_lock _{m_mutex}; if (const auto found = m_shaders.find(code); found != m_shaders.end()) { return &found->second; } }
-            auto patched = compiler.patch(code, error);
+            auto patched = compiler.patch(code, error, [](std::string_view text) { return dxil::patch_camera_reads(text); });
             std::scoped_lock _{m_mutex};
             return patched.empty() ? nullptr : &m_shaders.try_emplace(code, std::move(patched)).first->second; // Never removed.
         };
@@ -208,7 +210,7 @@ private:
     }
     void work() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        Compiler compiler{};
+        ShaderPatcher compiler{};
         const bool usable = compiler.make(m_create);
         for (;;) {
             Job job{};
@@ -250,7 +252,7 @@ private:
             if (!std::filesystem::exists(file, ec)) { continue; }
             const auto dll = LoadLibraryExW(file.c_str(), nullptr, load_flags);
             m_create = dll != nullptr ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(dll, "DxcCreateInstance")) : nullptr;
-            if (Compiler test{}; m_create != nullptr && test.make(m_create)) { return true; }
+            if (ShaderPatcher test{}; m_create != nullptr && test.make(m_create)) { return true; }
             m_create = nullptr;
         }
         return false;

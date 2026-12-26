@@ -183,6 +183,7 @@
 #include "SpareMemory.hpp"
 #include "VisibleCheck.hpp"
 #include "FrameArrivalWatch.hpp"
+#include "SpikeWatch.hpp"
 #include "CommandListHooks.hpp"
 #include "Stalker2Pipelines.hpp"
 #include "CpuTimes.hpp"
@@ -6209,6 +6210,14 @@ void set_short_jobs_on_main_queue(bool on) {
     sun.hold(held);
 }
 
+// The game draws its shadow maps twice: first what was in sight of the light last frame, then what else is. Each pass runs one
+// job per material of the whole world. One pass that draws everything makes the same shadows with 246 jobs less a frame, and
+// the compute queue is done 0.6 ms sooner.
+void set_one_shadow_pass(bool on) {
+    static HeldSetting setting{L"r.Shadow.Virtual.UseHZB", 0};
+    setting.hold(on && uevr::quad_views::g_test_one_shadow_pass.load(std::memory_order_relaxed));
+}
+
 // The main queue waits for the indirect light, which the compute queue draws. With the reflections there as well it waits less:
 // 0.17 ms a frame with someone's strand hair in view, nothing or a little less without. The picture is the same.
 void set_reflections_on_compute_queue(bool on) {
@@ -6544,6 +6553,7 @@ bool begin_frame(bool view_states_ready) {
         update_edge_denoiser(false);
         set_short_jobs_on_main_queue(false);
         set_reflections_on_compute_queue(false);
+        set_one_shadow_pass(false);
         set_seen_materials_only(false);
         update_fast_dlss(uevr::quad_views::FastDlss::NOWHERE);
         update_outer_level(0);
@@ -6583,6 +6593,7 @@ bool begin_frame(bool view_states_ready) {
     set_sun_rays(missing == nullptr);
     set_short_jobs_on_main_queue(missing == nullptr);
     set_reflections_on_compute_queue(missing == nullptr);
+    set_one_shadow_pass(missing == nullptr);
     set_seen_materials_only(missing == nullptr);
     // 1: the surroundings take turns, both sharp areas are drawn. 2: the sharp areas take turns too. 3: 1 or 2, whichever holds the headset's rate.
     const int kind = uevr::quad_views::g_test_frame_warp.load() < 0 ? vr->get_quad_frame_warp() : uevr::quad_views::g_test_frame_warp.load();
@@ -7510,7 +7521,13 @@ const std::vector<D3D12_RECT>* hidden_rects(const uevr::quad_views::stalker2::Vi
     return &kept.back();
 }
 
-template <class Draw> void run_paired_pass(uevr::quad_views::stalker2::PairedPass& paired, const void* views, uevr::quad_views::stalker2::Pass pass, Draw&& draw) {
+// One run of each Nanite material for all views; see MaterialTwins.hpp. Render thread, while its main pass is set up.
+thread_local bool g_one_material_pass{};
+uintptr_t g_materials_asked_return{}, g_materials_shaded_return{};
+void (*g_materials_wait)(void*){}; // The engine's wait for one of its tasks.
+
+// `whole`: the marked camera when it stands for every view of the picture, else 0. Known while draw() runs.
+template <class Draw> void run_paired_pass(uevr::quad_views::stalker2::PairedPass& paired, const void* views, uevr::quad_views::stalker2::Pass pass, Draw&& draw, D3D12_GPU_VIRTUAL_ADDRESS* whole = nullptr) {
     namespace qv = uevr::quad_views;
     auto& hooks = qv::CommandListHooks::get();
     if (views == nullptr || !hooks.complete()) {
@@ -7535,6 +7552,8 @@ template <class Draw> void run_paired_pass(uevr::quad_views::stalker2::PairedPas
                 SPDLOG_WARN("[QuadViews] Two views per draw: off, {}", hooks.twins().why());
             } else {
                 SPDLOG_INFO("[QuadViews] Two views per draw: on, the game has {} pipelines", pipelines.count());
+                const bool started = g_materials_wait != nullptr && hooks.materials().start(d3d12->get_device(), qv::stalker2::field<const void*>(buffer, qv::stalker2::BUFFER_DEVICE), hooks.twins().compiler());
+                SPDLOG_INFO("[QuadViews] One run of each Nanite material for all views: {}", started ? "on" : "off, the game's functions were not found");
             }
         }
     }
@@ -7546,7 +7565,9 @@ template <class Draw> void run_paired_pass(uevr::quad_views::stalker2::PairedPas
     const auto result = paired.run(array, pass, g_create_view_buffers, [&](const qv::stalker2::PassGroup& group, size_t size) {
         const auto rect = [](const qv::stalker2::ViewRect& r) { return D3D12_RECT{r.left, r.top, r.right, r.bottom}; };
         const bool main = group.pass == qv::stalker2::Pass::MAIN;
-        return hooks.paired().mark({0, UINT(group.count), {rect(group.rects[0]), rect(group.rects[1]), rect(group.rects[2]), rect(group.rects[3])}, main ? 5u : 0u, main ? 8u : 0u, hidden}, group.cameras, size);
+        const auto camera = hooks.paired().mark({0, UINT(group.count), {rect(group.rects[0]), rect(group.rects[1]), rect(group.rects[2]), rect(group.rects[3])}, main ? 5u : 0u, main ? 8u : 0u, hidden}, group.cameras, size);
+        if (whole != nullptr) { *whole = group.count == array->num ? camera : 0; }
+        return camera;
     }, draw, both_eyes);
     if (both_eyes) {
         g_eyes_shared.store(result == qv::stalker2::PairedPass::Result::PAIRED && (array->num == 2 || paired.joined()) ? std::min(g_eyes_shared.load() + 1, 1000u) : 0u, std::memory_order_release);
@@ -7563,6 +7584,14 @@ template <class Draw> void run_paired_pass(uevr::quad_views::stalker2::PairedPas
         SPDLOG_INFO_EVERY_N_SEC(5, "[QuadViews] Main pass {}{}. Since the last report: {} draws shared, {} of them with one call for two views, {} missed. Two-view pipelines: {} made, {} refused, {} waiting. Hidden area filled {} times",
             result == qv::stalker2::PairedPass::Result::PAIRED ? "shared" : "not shared this time", paired.joined() ? " by all four views" : "", hooks.paired().take_paired(), hooks.paired().take_instanced(), hooks.paired().take_missed(),
             twins.made, twins.refused, twins.waiting, hooks.paired().take_masked());
+        static auto told = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() - told >= std::chrono::seconds{5}) {
+            told = std::chrono::steady_clock::now();
+            const auto materials = hooks.materials().counts();
+            SPDLOG_INFO("[QuadViews] Nanite materials: {} jobs for all views at once, {} without a twin. Twins: {} made, {} refused, {} waiting, {} unknown. Each frame: {} us waiting for the list, {} us looking through it, {} new in it", hooks.paired().take_materials(),
+                hooks.paired().take_wrong_materials(), materials.made, materials.refused, materials.waiting, materials.unknown, materials.wait_us, materials.look_us, materials.changed);
+        }
+        if (const auto why = hooks.materials().take_error(); !why.empty()) { SPDLOG_WARN("[QuadViews] A Nanite material has no twin: {}. Each view runs the materials for itself while it is about", why); }
         if (const auto why = hooks.twins().take_error(); !why.empty()) { SPDLOG_INFO_EVERY_N_SEC(5, "[QuadViews] A pipeline stays at two calls: {}", why); }
     }
 }
@@ -7649,9 +7678,16 @@ void* render_main_pass(void* renderer, void* graph, void* views, void* textures,
     uintptr_t nanite, void* commands, void* raster_results) {
     static uevr::quad_views::stalker2::PairedPass paired{};
     void* returned{};
+    D3D12_GPU_VIRTUAL_ADDRESS whole{};
     run_paired_pass(paired, views, uevr::quad_views::stalker2::Pass::MAIN, [&] {
+        namespace s2 = uevr::quad_views::stalker2;
+        auto& hooks = uevr::quad_views::CommandListHooks::get();
+        g_one_material_pass = whole != 0 && uevr::quad_views::g_test_merge_materials.load(std::memory_order_relaxed) &&
+            s2::one_raster_result(raster_results, static_cast<const s2::ViewArray*>(views)->num) && hooks.materials().ready(commands, g_materials_wait);
+        if (g_one_material_pass) { hooks.paired().merge_materials(whole); }
         returned = uevr::quad_views::call_original<void*>(g_main_pass_hook, renderer, graph, views, textures, targets, depth_access, forward, decals, nanite, commands, raster_results);
-    });
+        g_one_material_pass = false;
+    }, &whole);
     // The final picture is made after this, on this thread.
     uevr::quad_views::stalker2::remove_lens_effects(static_cast<const uevr::quad_views::stalker2::ViewArray*>(views));
     remove_view_shaped_effects(static_cast<const uevr::quad_views::stalker2::ViewArray*>(views));
@@ -7799,7 +7835,7 @@ void install_final_gather(std::span<uint8_t> code) {
 
 // One Nanite culling and drawing pass for all views; see NaniteMerge. All of it runs inside RenderNanite, on one thread, but
 // the functions are used elsewhere too: where a call comes from tells them apart.
-safetyhook::InlineHook g_nanite_one_pass_hook{}, g_nanite_size_hook{}, g_nanite_create_hook{}, g_nanite_emit_hook{}, g_depth_pyramid_hook{};
+safetyhook::InlineHook g_nanite_one_pass_hook{}, g_nanite_size_hook{}, g_nanite_create_hook{}, g_nanite_emit_hook{}, g_depth_pyramid_hook{}, g_clear_target_hook{};
 uevr::quad_views::stalker2::NaniteMerge g_nanite_merge{};
 std::atomic<DWORD> g_nanite_merge_thread{};
 uintptr_t g_nanite_one_pass_return{}, g_nanite_size_return{}, g_nanite_create_return{}, g_nanite_emit_return{};
@@ -7808,6 +7844,7 @@ void** (*g_keep_graph_texture)(void* graph, void* texture){};
 bool merging_nanite() { return g_nanite_merge_thread.load(std::memory_order_relaxed) == GetCurrentThreadId() && g_nanite_merge.active(); }
 
 bool nanite_one_pass(const void* view) {
+    if (const auto from = reinterpret_cast<uintptr_t>(_ReturnAddress()); g_one_material_pass && (from == g_materials_asked_return || from == g_materials_shaded_return)) { return true; }
     if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != g_nanite_one_pass_return) { return uevr::quad_views::call_original<bool>(g_nanite_one_pass_hook, view); }
     if (uevr::quad_views::g_test_merge_culling.load(std::memory_order_relaxed) && (uevr::quad_views::stalker2::has_quad_views(view) || covers_both_eyes(view)) && g_nanite_merge.begin(view)) {
         g_nanite_merge_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -7840,17 +7877,41 @@ uint64_t build_depth_pyramid(void* graph, void* depth, void* drawn, const int32_
     return result;
 }
 
+// All views write which material each pixel has into the first one's picture, so that one run can shade them all. Each has a
+// part of its own there; only the first may clear it.
+struct { void* results{}; void* mask{}; uintptr_t clear_return{}; } g_nanite_mask{};
+void clear_target(void* graph, void* texture, void* value) {
+    if (g_nanite_mask.results != nullptr && reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_nanite_mask.clear_return && g_nanite_merge_thread.load(std::memory_order_relaxed) == GetCurrentThreadId()) {
+        std::memcpy(static_cast<uint8_t*>(g_nanite_mask.results) + uevr::quad_views::stalker2::RASTER_RESULT_MASK, &g_nanite_mask.mask, sizeof(void*));
+        return;
+    }
+    uevr::quad_views::call_original<void>(g_clear_target_hook, graph, texture, value);
+}
+
 void nanite_emit(void* graph, void* scene, const void* view, bool one_pass, void* results, void* depth, void* velocity) {
     if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != g_nanite_emit_return || !one_pass || !merging_nanite()) {
         uevr::quad_views::call_original<void>(g_nanite_emit_hook, graph, scene, view, one_pass, results, depth, velocity);
         return;
     }
-    g_nanite_merge.finish(results, [&](const void* v, void* r) { uevr::quad_views::call_original<void>(g_nanite_emit_hook, graph, scene, v, false, r, depth, velocity); });
+    const bool share = g_clear_target_hook && uevr::quad_views::g_test_merge_materials.load(std::memory_order_relaxed);
+    g_nanite_mask.mask = nullptr;
+    g_nanite_merge.finish(results, [&](const void* v, void* r) {
+        g_nanite_mask.results = share && g_nanite_mask.mask != nullptr ? r : nullptr;
+        uevr::quad_views::call_original<void>(g_nanite_emit_hook, graph, scene, v, false, r, depth, velocity);
+        if (g_nanite_mask.mask == nullptr) { g_nanite_mask.mask = uevr::quad_views::stalker2::field<void*>(r, uevr::quad_views::stalker2::RASTER_RESULT_MASK); }
+    });
+    g_nanite_mask.results = nullptr;
 }
 
 void install_nanite_merge(std::span<uint8_t> code) {
     if (const auto found = uevr::quad_views::stalker2::find_nanite_code(code)) {
         const auto at = [&](size_t offset) { return reinterpret_cast<uintptr_t>(code.data() + offset); };
+        if (const auto materials = uevr::quad_views::stalker2::find_material_pass(code, found->one_pass)) {
+            g_materials_asked_return = at(materials->asked_return); g_materials_shaded_return = at(materials->shaded_return);
+            g_materials_wait = reinterpret_cast<decltype(g_materials_wait)>(at(materials->wait_for_task));
+            g_nanite_mask.clear_return = at(materials->clear_return);
+            g_clear_target_hook = safetyhook::create_inline(reinterpret_cast<void*>(at(materials->clear)), &clear_target);
+        }
         g_nanite_one_pass_return = at(found->one_pass_return); g_nanite_size_return = at(found->picture_size_return);
         g_nanite_create_return = at(found->create_return); g_nanite_emit_return = at(found->emit_return);
         g_keep_graph_texture = reinterpret_cast<decltype(g_keep_graph_texture)>(at(found->keep_texture));
@@ -7884,6 +7945,7 @@ void install_game_changes() {
     std::error_code none{};
     if (std::filesystem::exists(Framework::get_persistent_dir("record_frames.txt"), none)) { // Only there for measuring.
         uevr::quad_views::FrameArrivalWatch::get().record(Framework::get_persistent_dir("frame_arrival.csv"));
+        uevr::quad_views::SpikeWatch::get().start(Framework::get_persistent_dir());
     }
 
     const auto gates = s2::find_lumen_gates(code);
@@ -32880,9 +32942,10 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
     // The exception handler will then patch out the instructions causing the crash and continue execution
     AddVectoredExceptionHandler(1, [](PEXCEPTION_POINTERS exception) -> LONG {
         if (uevr::nascar::is_target()) { return EXCEPTION_CONTINUE_SEARCH; }
-        static std::vector<Patch::Ptr> xrsystem_patches{};
-        static std::unordered_set<uintptr_t> ignored_addresses{};
-        static std::mutex handler_mutex{};
+        // Never destroyed: faults still arrive here while the game exits, after this module's own objects are gone.
+        static auto& xrsystem_patches = *new std::vector<Patch::Ptr>{};
+        static auto& ignored_addresses = *new std::unordered_set<uintptr_t>{};
+        static auto& handler_mutex = *new std::mutex{};
         thread_local bool in_handler{false};
 
         if (exception->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
@@ -32890,7 +32953,8 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
             // routine IsBadReadPtr probes on loading/render threads), and the statics above are not
             // thread-safe. This handler also probes memory itself, so a fault raised inside it must
             // pass through instead of re-entering. Ported from satyaloka93/UEVR-AFW-Compat.
-            const bool serialize = avowed_is_current_game();
+            // STALKER 2: a fault inside the handler called it again without end when the game exited.
+            static const bool serialize = avowed_is_current_game() || GetModuleHandleW(L"Stalker2-Win64-Shipping.exe") != nullptr;
 
             if (serialize && in_handler) {
                 return EXCEPTION_CONTINUE_SEARCH;

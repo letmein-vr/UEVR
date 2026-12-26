@@ -24,6 +24,7 @@
 #include "mods/vr/SteamVrFrame.hpp"
 #include "mods/vr/MenuWait.hpp"
 #include "mods/vr/DxilViewPatch.hpp"
+#include "mods/vr/DxilMaterialPatch.hpp"
 #include "mods/vr/CpuTimes.hpp"
 #include "mods/vr/UploadMemoryCopy.hpp"
 #include "utility/ImageCodeRanges.hpp"
@@ -339,6 +340,42 @@ int main(int argc, char** argv) {
         EXPECT(dxil::patch_pixel_shader(shader("5", read, "3")).error != nullptr);
         EXPECT(dxil::patch_pixel_shader(shader("6", "  %1 = call i32 @dx.op.viewID.i32(i32 138)\n", "3")).error != nullptr);
         EXPECT(dxil::patch_pixel_shader("").error != nullptr);
+    }
+    // A Nanite material's compute shader reads the camera of the view its pixel lies in.
+    {
+        const auto shader = [](const std::string& early, const std::string& late, const char* model = "cs") {
+            return std::string{"target triple = \"dxil-ms-dx\"\n%hostlayout.View = type { [1563 x float] }\ndefine void @MainCS() {\n"
+                "  %1 = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, i32 0, i32 0, i8 2 }, i32 0, i1 false)  ; a comment\n"
+                "  %2 = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %1, %dx.types.ResourceProperties { i32 13, i32 6252 })\n"
+                "  %3 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %9, i32 0)\n"} + early +
+                "  %4 = phi i32 [ %81, %58 ], [ %89, %83 ]\n  %5 = phi i32 [ %82, %58 ], [ %91, %83 ]\n  %6 = phi i32 [ %71, %58 ], [ %93, %83 ]\n" + late +
+                "  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %12, i32 %4, i32 %5, i32 undef, float 1.0, float 1.0, float 1.0, float 0.0, i8 15)\n  ret void\n}\n"
+                "!1 = !{!\"" + model + "\", i32 6, i32 6}\n!2 = !{i32 0, %hostlayout.View* undef, !\"\", i32 0, i32 0, i32 1, i32 6252, null}\n";
+        };
+        const std::string read = "  %7 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %2, i32 35)\n";
+        const auto good = dxil::patch_material_shader(shader("", read));
+        EXPECT(good.error == nullptr && good.reads == 1);
+        // The view is worked out after the last phi, for three more views, and moves the read.
+        const auto phi = good.text.find("%6 = phi"), rect = good.text.find("%qv.1.rect = "), moved = good.text.find("%qv.row0 = add i32 35, %qv.3.base");
+        EXPECT(phi < rect && rect < moved && moved != std::string::npos && good.text.find("%dx.types.Handle %2, i32 %qv.row0)") != std::string::npos);
+        EXPECT(good.text.find("%dx.types.Handle %2, i32 665)") != std::string::npos && good.text.find("%dx.types.Handle %2, i32 1689)") != std::string::npos); // 512 * view + 153
+        EXPECT(good.text.find("sub i32 %4, %qv.2.left") != std::string::npos && good.text.find("sub i32 %5, %qv.2.top") != std::string::npos);
+        EXPECT(good.text.find("ResourceProperties { i32 13, i32 30828 }") != std::string::npos && good.text.find("%qv.Cameras* undef, !\"\", i32 0, i32 0, i32 1, i32 30828, null}") != std::string::npos);
+        const auto none = shader("", "");
+        EXPECT(dxil::patch_material_shader(none).reads == 0 && dxil::patch_material_shader(none).error == nullptr && dxil::patch_material_shader(none).text == none);
+        EXPECT(dxil::patch_material_shader(shader(read, "")).error != nullptr);          // Before its pixel is known.
+        EXPECT(dxil::patch_material_shader(shader("", read, "ps")).error != nullptr);
+        EXPECT(dxil::patch_material_shader(shader("", "  %7 = call i32 @other(%dx.types.Handle %2)\n")).error != nullptr);
+        EXPECT(dxil::patch_material_shader("").error != nullptr);
+    }
+    // One Nanite pass for all views is told by results that name the same buffers.
+    {
+        std::vector<uint8_t> results(4 * stalker2::RASTER_RESULT_SIZE);
+        struct { const void* data; int32_t num, max; } list{results.data(), 4, 4};
+        for (int i = 0; i < 4; ++i) { std::memset(results.data() + i * stalker2::RASTER_RESULT_SIZE, 7, stalker2::RASTER_RESULT_SHARED); results[i * stalker2::RASTER_RESULT_SIZE + stalker2::RASTER_RESULT_SHARED] = uint8_t(i); }
+        EXPECT(stalker2::one_raster_result(&list, 4) && stalker2::one_raster_result(&list, 2) && !stalker2::one_raster_result(&list, 5) && !stalker2::one_raster_result(nullptr, 2));
+        results[3 * stalker2::RASTER_RESULT_SIZE + 56] = 8;
+        EXPECT(!stalker2::one_raster_result(&list, 4) && stalker2::one_raster_result(&list, 3));
     }
     // The order the engine's PRIMARY/SECONDARY pairing depends on: an inner view directly follows its own outer view.
     for (uint32_t view = 0; view < VIEW_COUNT; ++view) {
@@ -971,6 +1008,9 @@ int main(int argc, char** argv) {
             EXPECT(nanite && address(nanite->one_pass) == 0x1402f1345ull && address(nanite->one_pass_return) == 0x1402a1f9aull && address(nanite->picture_size) == 0x1404b4c56ull &&
                 address(nanite->picture_size_return) == 0x1402a1193ull && address(nanite->create) == 0x1402a2632ull && address(nanite->create_return) == 0x1402a15e6ull &&
                 address(nanite->emit) == 0x14242134full && address(nanite->emit_return) == 0x1402a1734ull && address(nanite->build_pyramid) == 0x1402722b8ull && address(nanite->keep_texture) == 0x14241cb7cull);
+            const auto shaded = nanite ? stalker2::find_material_pass(code, nanite->one_pass) : std::nullopt;
+            EXPECT(shaded && address(shaded->asked_return) == 0x1402d2294ull && address(shaded->shaded_return) == 0x1402eccb7ull && address(shaded->wait_for_task) == 0x14210b45aull &&
+                address(shaded->clear) == 0x142452b98ull && address(shaded->clear_return) == 0x14242155dull);
             const auto eyes = stalker2::find_two_eye_code(code);
             EXPECT(eyes && address(eyes->launch) == 0x14041c936ull && address(eyes->add_visible) == 0x144e55ea6ull && address(eyes->callback_set) == 0x14041d65cull && address(eyes->register_view) == 0x1402546b2ull && address(eyes->setup_lists) == 0x14224930eull);
             const auto light = stalker2::find_light_function(code);

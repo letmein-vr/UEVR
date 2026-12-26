@@ -45,16 +45,42 @@ public:
         spdlog::info("[GameQueue] Watching the command queues");
     }
 
-    // Around UEVR's work in a Present, on the same thread.
-    void begin_present() {
+    // Around UEVR's work in a Present, on the same thread. `on_games_queue`: do that work on the game's own queue. The game then
+    // has nothing to wait for; the card stood still about 0.3 ms a frame for going to the other queue and back.
+    void begin_present(bool on_games_queue = false) {
         s_in_present = true;
+        m_on_games_queue = on_games_queue && m_game_queue != nullptr && !m_failed;
+        m_waited = false;
         m_present_open = true;
+    }
+
+    // The queue for a command list of UEVR's. Presenting thread.
+    ID3D12CommandQueue* queue_for(ID3D12CommandQueue* present_queue, bool draws_to_window) {
+        if (!s_in_present || draws_to_window || !m_on_games_queue || m_game_queue.Get() == present_queue) {
+            return present_queue;
+        }
+        if (!m_waited && m_window_fence != nullptr) { // The menu was drawn on the other queue, long ago: after the last frame.
+            m_game_queue->Wait(m_window_fence.Get(), m_window_value);
+        }
+        m_waited = true;
+        return m_game_queue.Get();
+    }
+
+    // The list is submitted and its fence signalled on `queue`.
+    void submitted(ID3D12CommandQueue* queue, ID3D12CommandQueue* present_queue, ID3D12Fence* fence, UINT64 value) {
+        if (queue != present_queue) {
+            present_queue->Wait(fence, value); // The headset's software and the menu go on from there.
+        } else if (s_in_present || GetCurrentThreadId() == m_present_thread) {
+            m_window_fence = fence;
+            m_window_value = value;
+        }
     }
 
     // queue = the one UEVR has submitted its work to.
     void end_present(ID3D12Device* device, ID3D12CommandQueue* queue) {
         s_in_present = false;
         m_present_open = false;
+        m_present_thread = GetCurrentThreadId();
         if (m_original == nullptr || device == nullptr || queue == nullptr) {
             return;
         }
@@ -62,6 +88,8 @@ public:
         if (device != m_device) { // a new device: everything of the old one is void
             m_device = device;
             m_game_queue.Reset();
+            m_window_fence.Reset();
+            m_on_games_queue = false;
             m_fence.Reset();
             m_fence_value = 0;
             m_presents = 0;
@@ -73,7 +101,7 @@ public:
         if (++m_presents >= 60) {
             find_game_queue(queue);
         }
-        if (m_game_queue == nullptr || m_game_queue.Get() == queue) {
+        if (m_game_queue == nullptr || m_game_queue.Get() == queue || m_on_games_queue) {
             return;
         }
 
@@ -193,6 +221,11 @@ private:
     ID3D12CommandQueue* m_logged_present_queue{};
     d3d12::ComPtr<ID3D12Fence> m_fence{};
     UINT64 m_fence_value{};
+    d3d12::ComPtr<ID3D12Fence> m_window_fence{}; // Of the last list on the queue that presents. Presenting thread only, like the next four.
+    UINT64 m_window_value{};
+    DWORD m_present_thread{};
+    bool m_on_games_queue{};
+    bool m_waited{};
     uint32_t m_presents{};
     bool m_failed{};
     std::atomic<bool> m_present_open{};

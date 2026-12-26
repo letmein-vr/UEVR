@@ -558,7 +558,7 @@ inline constexpr std::array<int16_t, 120> BUILD_DEPTH_PYRAMID{
 inline constexpr std::array<int16_t, 48> KEEP_TEXTURE{
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x31, 0xE0, 0x48, 0x89, 0x44, 0x24, 0x48, 0x48, 0x89, 0x54, 0x24, 0x38, 0x8A, 0x42, 0x24, 0xA8, 0x01, 0x74, 0x26, 0xBE, 0x18, 0x01, 0x00, 0x00, 0x48, 0x03, 0x74, 0x24, 0x38};
 inline constexpr size_t VIEW_OLD_RECT = 0xD1F0, VIEW_OLD_PYRAMID = 0xDB18;       // PrevViewInfo.ViewRect, PrevViewInfo.HZB
-inline constexpr size_t RASTER_RESULT_SIZE = 912, RASTER_RESULT_SHARED = 120;    // FRasterResults: all before its VisibilityQuery
+inline constexpr size_t RASTER_RESULT_SIZE = 912, RASTER_RESULT_SHARED = 120, RASTER_RESULT_MASK = 96; // FRasterResults: all before its VisibilityQuery; ShadingMask
 struct NaniteCode {
     size_t one_pass, one_pass_return, picture_size, picture_size_return, create, create_return, emit, emit_return, build_pyramid, keep_texture;
 };
@@ -576,6 +576,29 @@ inline std::optional<NaniteCode> find_nanite_code(std::span<const uint8_t> code)
     c.build_pyramid = *build; c.keep_texture = *keep;
     for (const auto at : {c.one_pass, c.picture_size, c.create, c.emit}) { if (at >= code.size()) { return std::nullopt; } }
     return c;
+}
+// Nanite's materials: with "one pass" the engine starts them for the first view only, over the picture of all views together.
+// Where the main pass (FDeferredShadingSceneRenderer::RenderBasePassInternal) and Nanite::DispatchBasePass ask for it; the
+// second one first waits for the task that lists the materials, with the engine's own function for that.
+inline constexpr std::array<int16_t, 45> MATERIALS_ASKED{0x48, 0x8B, 0x57, 0x18, 0x4C, 0x89, 0xF1, 0xE8, -1, -1, -1, -1, 0xE9, -1, -1, -1, -1, 0x4C, 0x89, 0xF9, 0xE8, -1, -1, -1, -1, 0x89, 0x84, 0x24, 0xDC, 0x00, 0x00, 0x00, 0xE9, -1, -1, -1, -1, 0x83, 0xBC, 0x24, 0xA8, 0x00, 0x00, 0x00, 0x00};
+inline constexpr std::array<int16_t, 73> MATERIALS_SHADED{0x48, 0x8B, 0x4A, 0x48, 0x48, 0x85, 0xC9, 0x74, 0x05, 0xE8, -1, -1, -1, -1, 0x8B, 0x46, 0x04, 0x85, 0xC0, 0x0F, 0x84, -1, -1, -1, -1, 0x89, 0x84, 0x24, 0xEC, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x9C, 0x24, 0x48, 0x05, 0x00, 0x00, 0x48, 0x89, 0xB4, 0x24, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x76, 0x10, 0x48, 0x85, 0xF6, 0x0F, 0x85, -1, -1, -1, -1, 0x48, 0x89, 0xD9, 0xE8, -1, -1, -1, -1, 0x84, 0xC0, 0x0F, 0x85};
+// Nanite::EmitDepthTargets clears each view's shading mask (which material each pixel has) here.
+inline constexpr std::array<int16_t, 56> NANITE_CLEAR_MASK{0x49, 0xC7, 0x40, 0x28, 0x01, 0x00, 0x00, 0x00, 0x41, 0xC7, 0x40, 0x30, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0xE8, -1, -1, -1, -1, 0x45, 0x84, 0xF6, 0x0F, 0x85, -1, -1, -1, -1, 0x31, 0xFF, 0xBB, 0x02, 0x00, 0x00, 0x00, 0x48, 0x83, 0xBC, 0x24, -1, -1, -1, -1, 0x00, 0x40, 0x0F, 0x95, 0xC7};
+struct MaterialPass { size_t asked_return{}, shaded_return{}, wait_for_task{}, clear{}, clear_return{}; };
+inline std::optional<MaterialPass> find_material_pass(std::span<const uint8_t> code, size_t one_pass) {
+    const auto asked = find_only(code, MATERIALS_ASKED), shaded = find_only(code, MATERIALS_SHADED), clear = find_only(code, NANITE_CLEAR_MASK);
+    if (!asked || !shaded || !clear) { return std::nullopt; }
+    const auto target = [&](size_t after) { return size_t(int64_t(after) + field<int32_t>(code.data(), after - 4)); };
+    const MaterialPass found{*asked + 25, *shaded + 69, target(*shaded + 14), target(*clear + 27), *clear + 27};
+    if (target(found.asked_return) != one_pass || target(found.shaded_return) != one_pass || found.wait_for_task >= code.size() || found.clear >= code.size()) { return std::nullopt; }
+    return found;
+}
+// Did one Nanite pass draw all these views? Then their results (FRasterResults) name the same buffers.
+inline bool one_raster_result(const void* results, int count) {
+    const auto* const list = results != nullptr ? field<const uint8_t*>(results, 0) : nullptr;
+    if (list == nullptr || field<int32_t>(results, 8) < count) { return false; }
+    for (int i = 1; i < count; ++i) { if (std::memcmp(list, list + i * RASTER_RESULT_SIZE, RASTER_RESULT_SHARED) != 0) { return false; } }
+    return true;
 }
 // Render thread only.
 class NaniteMerge {

@@ -6978,6 +6978,7 @@ void D3D12Component::clear_backbuffer() {
         return;
     }
     const float clear_color[] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    backbuffer_ctx.commands.draws_to_window = true;
     backbuffer_ctx.commands.clear_rtv(backbuffer_ctx.texture.Get(), backbuffer_ctx.get_rtv(), clear_color, D3D12_RESOURCE_STATE_PRESENT);
     backbuffer_ctx.commands.execute();
 }

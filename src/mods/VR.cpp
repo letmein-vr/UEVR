@@ -8974,10 +8974,13 @@ void VR::on_frame() {
                     if (name == "inner_skip") { uevr::quad_views::g_test_inner_skip.store(value != 0); }
                     if (name == "one_depth_list") { uevr::quad_views::g_test_one_depth_list.store(value != 0); }
                     if (name == "share_sun") { uevr::quad_views::g_test_share_sun.store(value != 0); }
+                    if (name == "games_queue") { uevr::quad_views::g_test_games_queue.store(int(value)); }
+                    if (name == "one_shadow_pass") { uevr::quad_views::g_test_one_shadow_pass.store(value != 0); }
                     if (name == "side_reflections") { uevr::quad_views::g_test_side_reflections.store(value != 0); }
                     if (name == "hair_once") { uevr::quad_views::g_test_hair_once.store(value != 0); }
                     if (name == "join_eyes") { uevr::quad_views::g_test_join_eyes.store(value != 0); }
                     if (name == "merge_culling") { uevr::quad_views::g_test_merge_culling.store(value != 0); }
+                    if (name == "merge_materials") { uevr::quad_views::g_test_merge_materials.store(value != 0); }
                     if (name == "gaze_x") { uevr::quad_views::g_test_gaze_x.store(value); }
                     if (name == "gaze_y") { uevr::quad_views::g_test_gaze_y.store(value); }
                     if (name == "two_views_per_draw") { uevr::quad_views::CommandListHooks::get().twins().set_enabled(value != 0); }
@@ -9361,7 +9364,7 @@ void VR::on_present() {
     const bool hold_game_queue = g_framework->is_dx12();
     if (hold_game_queue) {
         vrmod::GameQueue::get().install(g_framework->get_d3d12_hook()->get_command_queue());
-        vrmod::GameQueue::get().begin_present();
+        vrmod::GameQueue::get().begin_present(!m_desktop_fix->value() && uevr::quad_views::g_test_games_queue.load(std::memory_order_relaxed) != 0);
     }
     utility::ScopeGuard game_queue_guard{[&]() {
         if (hold_game_queue) {

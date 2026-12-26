@@ -68,6 +68,7 @@ struct CommandContext {
     bool waiting_for_fence{false};
     bool has_commands{false};
     bool poisoned{false};
+    bool draws_to_window{false}; // Into the desktop window: stays on the queue the window presents from.
     uint64_t close_failure_count{0};
 
     std::wstring internal_name{L"CommandContext object"};

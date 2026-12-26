@@ -26,6 +26,7 @@ public:
     ViewDrawCounters& counters() { return m_counters; }
     PairedDraws& paired() { return m_paired; }
     PipelineTwins& twins() { return m_twins; }
+    MaterialTwins& materials() { return m_materials; }
 
     // The engine's command signatures that draw. ExecuteIndirect also runs compute work, which must never be repeated and
     // which nothing else tells apart: the draw state of the pass before it is still set.
@@ -44,7 +45,7 @@ public:
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_marks))) ||
             FAILED(m_marks->Map(0, nullptr, &bytes))) { return false; }
         m_paired.attach(m_marks->GetGPUVirtualAddress(), bytes);
-        m_paired.set_twins(&m_twins);
+        m_paired.set_twins(&m_twins, &m_materials);
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator{};
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list{};
         if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
@@ -96,14 +97,14 @@ private:
         return *instance;
     }
     static inline std::atomic<CommandListHooks*> s_made{};
-    enum Call : size_t { RESET, DRAW, DRAW_INDEXED, VIEWPORTS, SCISSORS, ROOT, CONSTANTS, TARGETS, PIPELINE, CLOSE, DISPATCH, INDIRECT, MESH, COUNT };
-    static constexpr std::array<size_t, COUNT> SLOTS{10, 12, 13, 21, 22, 30, 38, 46, 25, 9, 14, 59, 79};
+    enum Call : size_t { RESET, DRAW, DRAW_INDEXED, VIEWPORTS, SCISSORS, ROOT, CONSTANTS, TARGETS, PIPELINE, CLOSE, DISPATCH, INDIRECT, JOB_ROOT, JOB_CONSTANTS, MESH, COUNT };
+    static constexpr std::array<size_t, COUNT> SLOTS{10, 12, 13, 21, 22, 30, 38, 46, 25, 9, 14, 59, 29, 37, 79};
     struct Hook { void** table{}; std::array<void*, COUNT> original{}; };
     using List = ID3D12GraphicsCommandList;
 
     static void* detour(size_t i) {
         void* const all[COUNT]{(void*)&reset, (void*)&draw, (void*)&draw_indexed, (void*)&viewports, (void*)&scissors, (void*)&root,
-            (void*)&constants, (void*)&targets, (void*)&pipeline, (void*)&close, (void*)&dispatch, (void*)&execute_indirect, (void*)&dispatch_mesh};
+            (void*)&constants, (void*)&targets, (void*)&pipeline, (void*)&close, (void*)&dispatch, (void*)&execute_indirect, (void*)&job_root, (void*)&job_constants, (void*)&dispatch_mesh};
         return all[i];
     }
     static bool write(void** slot, void* value) {
@@ -183,6 +184,14 @@ private:
         address = get().m_paired.on_constants(list, calls(h), slot, address);
         ((decltype(&constants))h.original[CONSTANTS])(list, slot, address);
     }
+    static void WINAPI job_root(List* list, ID3D12RootSignature* r) {
+        get().m_paired.on_job_root(list, r);
+        ((decltype(&job_root))hook_of(list).original[JOB_ROOT])(list, r);
+    }
+    static void WINAPI job_constants(List* list, UINT slot, D3D12_GPU_VIRTUAL_ADDRESS address) {
+        get().m_paired.on_job_constants(list, slot, address);
+        ((decltype(&job_constants))hook_of(list).original[JOB_CONSTANTS])(list, slot, address);
+    }
     static void WINAPI targets(List* list, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rt, BOOL range, const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
         const auto& h = hook_of(list);
         get().m_paired.on_targets(list, calls(h), n, ds);
@@ -211,6 +220,7 @@ private:
             return;
         }
         self.m_counters.count(list, ViewDrawCounters::INDIRECT);
+        self.m_paired.on_job(list, calls(h));
         GpuProfiler::get().step(list, GpuProfiler::DISPATCH_INDIRECT, uint32_t(ao));
         run();
     }
@@ -227,6 +237,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> m_marks{};
     ViewDrawCounters m_counters{};
     PipelineTwins m_twins{};
+    MaterialTwins m_materials{};
     PairedDraws m_paired{};
 };
 } // namespace uevr::quad_views

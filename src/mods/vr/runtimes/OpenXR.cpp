@@ -27,6 +27,7 @@
 #include "../../../utility/Logging.hpp"
 #include "../../../utility/PacingRecorder.hpp"
 #include "../FrameArrivalWatch.hpp"
+#include "../SpikeWatch.hpp"
 #include "OpenXR.hpp"
 #include "../NativeOpenXRArrayPolicy.hpp"
 #include "../SteamFrameBindings.hpp"
@@ -4271,6 +4272,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 
     if (g_framework->is_dx12() && !layers.empty()) {
         const auto& hook = g_framework->get_d3d12_hook();
+        uevr::quad_views::SpikeWatch::get().handed();
         uevr::quad_views::FrameArrivalWatch::get().handed(hook->get_device(), hook->get_command_queue(), frame_end_info.displayTime, this->frame_state.predictedDisplayPeriod);
     }
 

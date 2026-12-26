@@ -11,6 +11,7 @@
 #include "CommandContext.hpp"
 #include "utility/GpuRetirement.hpp"
 #include "../NativeOpenXRArrayD3D12.hpp"
+#include "../GameQueue.hpp"
 
 namespace {
 constexpr auto FENCE_PROFILER_LOG_INTERVAL = std::chrono::seconds(5);
@@ -751,9 +752,10 @@ void CommandContext::execute() {
         const auto execute_start = profile_fence
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        command_queue->ExecuteCommandLists(1, cmd_lists);
+        auto* const queue = vrmod::GameQueue::get().queue_for(command_queue, this->draws_to_window);
+        queue->ExecuteCommandLists(1, cmd_lists);
         const auto next_fence_value = this->fence_value + 1;
-        const auto signal_result = command_queue->Signal(this->fence.Get(), next_fence_value);
+        const auto signal_result = queue->Signal(this->fence.Get(), next_fence_value);
         if (FAILED(signal_result)) {
             this->poisoned = true;
             spdlog::error(
@@ -764,6 +766,7 @@ void CommandContext::execute() {
         }
 
         this->fence_value = next_fence_value;
+        vrmod::GameQueue::get().submitted(queue, command_queue, this->fence.Get(), next_fence_value);
         const auto event_result = this->fence->SetEventOnCompletion(this->fence_value, this->fence_event);
         if (FAILED(event_result)) {
             this->poisoned = true;

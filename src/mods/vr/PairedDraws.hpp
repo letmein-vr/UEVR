@@ -25,6 +25,7 @@
 
 #include <vector>
 
+#include "MaterialTwins.hpp"
 #include "PipelineTwins.hpp"
 #include "UploadMemoryCopy.hpp"
 
@@ -36,6 +37,7 @@ struct ViewGroup {
     UINT min_targets{}, max_targets{};          // Colour targets of the pass. It always has a depth target.
     const std::vector<D3D12_RECT>* hidden{};    // What no lens shows, in the depth target: made the nearest thing before the first draw.
     bool by_size{};                             // The two outer views come first, then the inner ones. Set by mark().
+    bool materials{};                           // The Nanite materials of this pass run once for all views (MaterialTwins.hpp).
 };
 
 class PairedDraws {
@@ -55,7 +57,7 @@ public:
     void attach(D3D12_GPU_VIRTUAL_ADDRESS base, void* bytes) { m_base = base; m_bytes = static_cast<uint8_t*>(bytes); }
     std::atomic<bool> pair_by_size{true};
     std::atomic<bool> skip_inner{false}; // Measuring only: leaves the inner views without these draws.
-    void set_twins(PipelineTwins* twins) { m_twins = twins; }
+    void set_twins(PipelineTwins* twins, MaterialTwins* materials) { m_twins = twins; m_materials = materials; }
     // Render thread, before the pass is recorded. The address to draw the first view with, or 0.
     D3D12_GPU_VIRTUAL_ADDRESS mark(ViewGroup group, std::array<const void*, 4> cameras, size_t size) {
         if (m_bytes == nullptr || size == 0 || size > CAMERA_STRIDE || (group.count != 2 && group.count != 4)) { return 0; }
@@ -65,10 +67,19 @@ public:
         for (UINT i = 0; i < group.count; ++i) { if (cameras[i] == nullptr) { return 0; } }
         const auto at = m_next++ % MARKS;
         for (UINT i = 0; i < group.count; ++i) { copy_from_upload(m_bytes + size_t(at) * MARK_SIZE + size_t(i) * CAMERA_STRIDE, cameras[i], size); }
+        // A material's job looks for each pixel's view among four (DxilMaterialPatch.hpp). Those that are not there have no pixels.
+        for (size_t i = group.count; i < 4; ++i) { std::memset(m_bytes + size_t(at) * MARK_SIZE + i * CAMERA_STRIDE + dxil::CAMERA_RECT_ROW * 16, 0, 16); }
         group.camera = m_base + uint64_t(at) * MARK_SIZE;
         m_groups[at] = group;
         return group.camera;
     }
+    // Render thread, after mark() and before the pass is recorded: its materials will run once for all views.
+    void merge_materials(D3D12_GPU_VIRTUAL_ADDRESS camera) {
+        const auto offset = camera - m_base;
+        if (m_base != 0 && offset < uint64_t(MARKS) * MARK_SIZE) { m_groups[size_t(offset / MARK_SIZE)].materials = true; }
+    }
+    uint64_t take_materials() { return take(MATERIALS); }
+    uint64_t take_wrong_materials() { return take(WRONG_MATERIALS); } // Jobs without a twin: wrong in all views but the first. Should stay 0.
     // Those of them that took one call for every two views.
     uint64_t take_instanced() { return take(INSTANCED); }
     uint64_t take_paired() { return take(PAIRED); }
@@ -80,7 +91,7 @@ public:
     // Everything below runs on whichever thread records `list`.
     static constexpr size_t RECTS_AT_ONCE = 16;
     static constexpr UINT TWO = 16; // TWO + n: views n and n + 1 at once, with the two-view pipeline.
-    enum Counted : size_t { PAIRED, INSTANCED, MISSED, MASKED, SKIPPED, COUNTED };
+    enum Counted : size_t { PAIRED, INSTANCED, MISSED, MASKED, SKIPPED, MATERIALS, WRONG_MATERIALS, COUNTED };
     struct State {
         ID3D12PipelineState *pipeline{}, *bound{}; // The engine's, and what is really set: they differ only in TWO.
         ID3D12RootSignature* root{};
@@ -92,6 +103,10 @@ public:
         bool depth{}, has_viewport{}, has_scissor{};
         D3D12_CPU_DESCRIPTOR_HANDLE depth_target{};
         D3D12_GPU_VIRTUAL_ADDRESS masked{}; // The group whose hidden area this list has filled.
+        // Compute work of its own: only the materials' jobs matter.
+        ID3D12RootSignature* job_root{};
+        uint64_t job_slots{};
+        bool job_materials{}, job_twin{}; // The camera bound for it is one of a merged pass; `bound` is a material's twin.
         UINT setup{}; // Which of the group's views the list is set up for now, or TWO + n.
         // Counted per list, which one thread writes at a time. One count for all threads costs more than the rest of a draw's work here.
         std::array<uint64_t, COUNTED> counts{};
@@ -109,6 +124,10 @@ public:
         auto* s = find(list);
         if (s == nullptr) { return pipeline; }
         s->pipeline = s->bound = pipeline;
+        s->job_twin = false;
+        if (s->job_materials && m_materials != nullptr) {
+            if (auto* const twin = m_materials->find(pipeline, false)) { s->job_twin = true; return s->bound = twin; }
+        }
         if (s->setup >= TWO && s->slots != 0) { if (auto* const twin = twin_of(*s, false)) { s->bound = twin; } }
         return s->bound;
     }
@@ -150,6 +169,36 @@ public:
         if (s->slots == 0) { s->group = group; }
         s->slots |= bit;
         return camera_of(*s, view_of(s->setup));
+    }
+    void on_job_root(ID3D12GraphicsCommandList* list, ID3D12RootSignature* root) {
+        auto* s = find(list);
+        if (s != nullptr && s->job_root != root) { s->job_root = root; s->job_slots = 0; s->job_materials = false; }
+    }
+    void on_job_constants(ID3D12GraphicsCommandList* list, UINT slot, D3D12_GPU_VIRTUAL_ADDRESS address) {
+        if (slot >= 64) { return; }
+        auto* s = find(list);
+        const uint64_t bit = 1ull << slot;
+        if (ViewGroup group{}; s != nullptr && lookup(address, group)) {
+            s->job_slots |= bit;
+            s->job_materials = group.materials;
+        } else if (s != nullptr && (s->job_slots & bit) != 0) {
+            s->job_slots &= ~bit;
+            if (s->job_slots == 0) { s->job_materials = false; }
+        }
+    }
+    // Before an indirect job: a material of a merged pass runs with its twin, everything else with the engine's own pipeline.
+    void on_job(ID3D12GraphicsCommandList* list, const Calls& calls) {
+        auto* s = find(list);
+        if (s == nullptr) { return; }
+        if (s->job_materials && m_materials != nullptr) {
+            if (!s->job_twin) {
+                if (auto* const twin = m_materials->find(s->pipeline, true)) { calls.pipeline(list, s->bound = twin); s->job_twin = true; }
+            }
+            count(*s, s->job_twin ? MATERIALS : WRONG_MATERIALS);
+        } else if (s->job_twin) {
+            calls.pipeline(list, s->bound = s->pipeline);
+            s->job_twin = false;
+        }
     }
     // Calls draw() once, or once per view. `outer_only`: no inner view can see it (InnerSkip.hpp).
     template <class Draw> void on_draw(ID3D12GraphicsCommandList* list, const Calls& calls, Draw&& draw, bool outer_only = false) {
@@ -292,6 +341,7 @@ private:
     D3D12_GPU_VIRTUAL_ADDRESS m_base{};
     uint8_t* m_bytes{};
     PipelineTwins* m_twins{};
+    MaterialTwins* m_materials{};
     std::array<std::atomic<uint64_t>, COUNTED> m_taken{};
     uint32_t m_next{};
     std::array<ViewGroup, MARKS> m_groups{};
