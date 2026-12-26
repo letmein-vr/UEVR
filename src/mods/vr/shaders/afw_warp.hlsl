@@ -56,7 +56,7 @@ static const float TORN = 8.0;        // px, gap between a hand and a weapon tha
 static const int ROUNDS = 5;
 static const int CELL = 2;
 static const int MOTION_TILE = 8;
-static const int HOLE_REACH = 48;     // cells
+static const int HOLE_REACH = 110;    // cells
 
 // The debug tints: red, green = both pictures fit, the drawn eye / the own picture was taken; orange, cyan = only that one
 // fits; yellow = not quite; blue = gap between a hand and a weapon; magenta = neither has it.
@@ -371,8 +371,7 @@ float3 sharp(Texture2D<float4> source, float2 p)
 
 static const int2 SIDES[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
 static const int MARGIN = 3;       // cells
-static const float OUTLINE = 3.0;     // that of a wall counts more than what is on it
-static const float LINE_NOISE = 0.0002;
+static const float LINE_NOISE = 0.01;
 static const float LINE_SLACK = 4.0; // a wire in front of the sky still counts as the same background
 static const float SIDE = 1.5;     // depths this close are the same background, however rough
 
@@ -416,15 +415,21 @@ static const int CACHE = GROUP / CELL + 2;
 groupshared uint gs_drawn[CACHE * CACHE];
 groupshared uint gs_last[CACHE * CACHE];
 groupshared uint gs_near; // a hand or weapon in the own picture is around here
+groupshared uint gs_mixed; // the pictures do not agree everywhere here, or a hand or weapon is or was close
 groupshared uint gs_hole; // cells around here neither picture has
-groupshared float3 gs_lines[GROUP * GROUP];
+groupshared float3 gs_lines[GROUP * GROUP];    // what is on the background
+groupshared float3 gs_outlines[GROUP * GROUP]; // where one background ends and another begins
+groupshared float3 gs_middle[GROUP * GROUP];   // of the outlines: sum of the places, weight
+groupshared uint gs_closest;                   // cells, and which thread found it
 
 static const float LINE_STEP = 9.0; // px between the samples find_lines looks at
+static const float STRAIGHT = 4.0;
 static const uint LINE_HOLE = 12;    // cells: gaps between leaves are not worth it
 static const int LINE_SIDE = 16;     // samples across
 
-float3 line_sample(Texture2D<float4> color, Texture2D<float> depth, float2 at)
+float3 line_sample(Texture2D<float4> color, Texture2D<float> depth, float2 at, out bool outline)
 {
+    outline = false;
     float front = 0.0;
     float back = 1e30;
     [unroll] for (int n = 0; n < 8; ++n)
@@ -433,25 +438,28 @@ float3 line_sample(Texture2D<float4> color, Texture2D<float> depth, float2 at)
         front = max(front, max(max(m.x, m.y), max(m.z, m.w)));
         back = min(back, min(min(m.x, m.y), min(m.z, m.w)));
     }
+    outline = front <= g_near && front > back * SIDE + g_edge * LINE_SLACK;
     if (front > g_near)
         return 0.0; // the outline of a hand or weapon is not a line in the background
     // Over 12 px: a smaller one follows the steps a slanted line is drawn with. Round: a square one leans towards its sides.
     const float2 corner = floor(at + 0.5);
     float2 g = 0.0;
+    float mean = 0.0;
     [unroll] for (int i = 0; i < 36; ++i)
     {
         const float2 o = float2(i % 6, i / 6) * 2.0 - 5.0;
-        g += o * exp(-dot(o, o) / 8.0) * dot(color.SampleLevel(g_linear, (corner + o) / g_size, 0).rgb, float3(0.3, 0.6, 0.1));
+        const float light = dot(color.SampleLevel(g_linear, (corner + o) / g_size, 0).rgb, float3(0.3, 0.6, 0.1));
+        g += o * exp(-dot(o, o) / 8.0) * light;
+        mean += light / 36.0;
     }
-    g *= 0.2;
-    return float3(g.x * g.x, g.y * g.y, g.x * g.y) * dot(g, g) // clear lines count more than clouds
-        * (front > back * SIDE + g_edge * LINE_SLACK ? OUTLINE : 1.0);
+    g *= 0.2 / (mean + 0.02); // a line in the dark is one as well
+    return float3(g.x * g.x, g.y * g.y, g.x * g.y);
 }
 
 // The direction lines in the background have around here: the products of its gradient, one thread's share of the samples.
-float3 find_lines(float2 center, uint index)
+void find_lines(float2 center, uint index, out float3 lines, out float3 outlines, out float3 outline_middle)
 {
-    float3 sum = 0.0;
+    lines = outlines = outline_middle = 0.0;
     [loop] for (uint i = index; i < uint(LINE_SIDE * LINE_SIDE); i += GROUP * GROUP)
     {
         // On a grid that stays where it is, so that neighbouring groups see almost the same.
@@ -466,78 +474,150 @@ float3 find_lines(float2 center, uint index)
         if (d < 0.0 || d > g_near)
             continue;
         float3 at;
+        float3 found = 0.0;
+        bool outline = false;
         if (project(g_to_drawn, p, d, at) && inside(at.xy) && g_depth.Load(int3(texel(at.xy), 0)) <= at.z * SIDE + g_edge)
-            sum += weight * line_sample(g_color, g_depth, at.xy);
+            found = weight * line_sample(g_color, g_depth, at.xy, outline);
         else if (g_has_last != 0 && project(g_to_last, p, d, at) && inside(at.xy) && g_last_depth.Load(int3(texel(at.xy), 0)) <= at.z * SIDE + g_edge)
-            sum += weight * line_sample(g_last_color, g_last_depth, at.xy);
+            found = weight * line_sample(g_last_color, g_last_depth, at.xy, outline);
+        if (outline)
+        {
+            outlines += weight * float3(off * off, off.x * off.y);
+            outline_middle += weight * float3(off, 1.0);
+        }
+        else
+            lines += found;
     }
-    return sum;
 }
 
-// Goes on with the lines on both sides of a hole. Returns how much there is to go on with.
 bool same_side(float a, float b, float slack) { return max(a, b) <= min(a, b) * SIDE + slack; }
 
-float along_lines(float2 p, float depth, float closest_px, out float3 color)
+// Background past the edge of a hole and past the halo there.
+bool landed(float2 p, float2 further, float slack, out float depth)
 {
-    color = 0.0;
-    if (gs_hole < LINE_HOLE)
-        return 0.0;
-    float3 t = 0.0;
-    [loop] for (uint i = 0; i < uint(GROUP * GROUP); ++i)
-        t += gs_lines[i];
-    const float spread = sqrt((t.x - t.y) * (t.x - t.y) + 4.0 * t.z * t.z);
-    const float clear = spread / (t.x + t.y + LINE_NOISE);
-    if (clear < 0.4)
-        return 0.0;
+    const float d = known_depth(int2(p) / CELL);
+    const float e = known_depth(int2(further) / CELL);
+    depth = max(d, e);
+    return min(d, e) >= 0.0 && same_side(d, e, slack);
+}
+
+// Steps of CELL px to the other side of the hole, 0 = none. They grow on the way, then it goes back to the edge.
+int to_edge(float2 p, float2 step, float slack, out float depth)
+{
+    int before = 0;
+    [loop] for (int s = 1; s <= HOLE_REACH; s += 1 + s / 8)
+    {
+        if (!inside(p + step * float(s + MARGIN)))
+            break;
+        if (landed(p + step * float(s), p + step * float(s + MARGIN), slack, depth))
+        {
+            [loop] while (s - before > 1)
+            {
+                const int middle = (s + before) / 2;
+                float there;
+                if (landed(p + step * float(middle), p + step * float(middle + MARGIN), slack, there))
+                {
+                    s = middle;
+                    depth = there;
+                }
+                else
+                    before = middle;
+            }
+            return s;
+        }
+        before = s;
+    }
+    depth = 0.0;
+    return 0;
+}
+
+// The direction most of them have, and how clearly.
+float direction(float3 t, out float2 step)
+{
     const float angle = 0.5 * atan2(2.0 * t.z, t.x - t.y); // of the gradient
     const float2 along = float2(-sin(angle), cos(angle));
-    const float2 step = along * CELL / max(abs(along.x), abs(along.y));
+    step = along * CELL / max(abs(along.x), abs(along.y));
+    return sqrt((t.x - t.y) * (t.x - t.y) + 4.0 * t.z * t.z) / (t.x + t.y + LINE_NOISE);
+}
 
+// Goes on with what is on both sides of a hole in this direction. Returns false if there is nothing.
+bool go_on(float2 p, float2 step, float closest_depth, float closest_px, out float3 color, out float depth)
+{
     const float slack = g_edge * LINE_SLACK;
+    color = 0.0;
+    depth = -1.0;
     float weight = 0.0;
-    float first_depth = -1.0;
     int first_steps = 0;
     [unroll] for (int side = -1; side <= 1; side += 2)
     {
-        [loop] for (int s = 1; s <= HOLE_REACH; ++s)
+        float e;
+        const int s = to_edge(p, step * float(side), slack, e);
+        if (s == 0 || e > g_near) // the background goes on behind a hand or weapon
+            continue;
+        const float2 further = p + step * float(side * (s + MARGIN));
+        // Something else than on the closest side only if it is not much farther away.
+        if (!same_side(e, closest_depth, slack) && length(further - p) > closest_px * 1.5)
+            continue;
+        float3 c;
+        if (!known_color(2.0 * further - p, e, slack, c) && !known_color(further, e, slack, c))
+            continue;
+        if (depth >= 0.0 && !same_side(e, depth, slack))
         {
-            const float2 q = p + step * float(side * s);
-            const float2 further = q + step * float(side * MARGIN);
-            if (!inside(further))
-                break;
-            const float d = known_depth(int2(q) / CELL);
-            const float e = known_depth(int2(further) / CELL);
-            if (d < 0.0 || e < 0.0)
+            if (s >= first_steps)
                 continue;
-            if (max(d, e) > g_near)
-                break; // a hand or weapon, the background goes on behind it
-            // Something else than on the closest side only if it is not much farther away.
-            if (max(d, e) > min(d, e) * SIDE + slack ||
-                (!same_side(e, depth, slack) && length(further - p) > closest_px * 1.5))
-                break;
-            float3 c;
-            if (known_color(2.0 * further - p, e, slack, c) || known_color(further, e, slack, c))
-            {
-                const float w = 1.0 / float((s + MARGIN) * (s + MARGIN));
-                if (first_depth >= 0.0 && !same_side(e, first_depth, slack))
-                {
-                    if (s >= first_steps)
-                        break;
-                    color = 0.0;
-                    weight = 0.0;
-                }
-                color += c * w;
-                weight += w;
-                first_depth = e;
-                first_steps = s;
-            }
-            break;
+            color = 0.0;
+            weight = 0.0;
         }
+        const float w = 1.0 / float((s + MARGIN) * (s + MARGIN));
+        color += c * w;
+        weight += w;
+        depth = e;
+        first_steps = s;
     }
     if (weight <= 0.0)
-        return 0.0;
+        return false;
     color /= weight;
-    return smoothstep(0.4, 0.7, clear);
+    return true;
+}
+
+// The outline between two backgrounds decides which of them is at p, the lines on it what it looks like.
+void along_lines(float2 p, float closest_px, inout float3 color, inout float depth)
+{
+    if (gs_hole < LINE_HOLE)
+        return;
+    float3 lines = 0.0;
+    float3 outlines = 0.0;
+    float3 middle = 0.0;
+    [loop] for (uint i = 0; i < uint(GROUP * GROUP); ++i)
+    {
+        lines += gs_lines[i];
+        outlines += gs_outlines[i];
+        middle += gs_middle[i];
+    }
+
+    float3 c;
+    float d;
+    float2 step;
+    float clear = 0.0;
+    if (middle.z > 0.0)
+    {
+        // The line through the places where the outline is.
+        middle.xy /= middle.z;
+        const float3 spread = outlines / middle.z - float3(middle.xy * middle.xy, middle.x * middle.y);
+        clear = direction(float3(spread.y, spread.x, -spread.z), step) * saturate(middle.z);
+    }
+    if (clear > 0.4 && go_on(p, step, depth, 1e6, c, d))
+    {
+        color = same_side(d, depth, g_edge * LINE_SLACK) ? lerp(color, c, smoothstep(0.4, 0.7, clear)) : c;
+        depth = d;
+    }
+    // What has no direction goes straight to the closest side.
+    const float2 side = normalize(float2(SIDES[gs_closest & 7]));
+    const float along = sqrt((lines.x - lines.y) * (lines.x - lines.y) + 4.0 * lines.z * lines.z);
+    lines += (lines.x + lines.y - along) * 0.5 * STRAIGHT * float3(side.y * side.y, side.x * side.x, -side.x * side.y);
+    clear = direction(lines, step);
+    if (clear > 0.4 && go_on(p, step, depth, closest_px, c, d) && same_side(d, depth, g_edge * LINE_SLACK))
+        color = lerp(color, c, smoothstep(0.4, 0.7, clear));
 }
 
 [numthreads(GROUP, GROUP, 1)]
@@ -548,6 +628,8 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
     {
         gs_near = 0;
         gs_hole = 0;
+        gs_mixed = 0;
+        gs_closest = 0xffffffff;
     }
     GroupMemoryBarrierWithGroupSync();
     if (index < uint(CACHE * CACHE))
@@ -560,9 +642,44 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
             InterlockedOr(gs_near, 1);
         if (seed == 0 && gs_drawn[index] == 0)
             InterlockedAdd(gs_hole, 1);
+        const float a = asfloat(gs_drawn[index]);
+        const float b = f16tof32(seed >> 16);
+        if (seed == 0 || gs_drawn[index] == 0 || max(a, b) > g_near || !same_depth(a, b))
+            InterlockedOr(gs_mixed, 1);
     }
     GroupMemoryBarrierWithGroupSync();
-    gs_lines[index] = gs_hole >= LINE_HOLE ? find_lines(float2(group.xy * GROUP + GROUP / 2), index) : 0.0;
+    // Deep in a hole, look at the lines where it ends.
+    const float2 middle = float2(group.xy * GROUP + GROUP / 2);
+    if (gs_hole >= LINE_HOLE)
+    {
+        const int far = int(2u << (index / 8));
+        const float2 there = middle + float2(SIDES[index % 8] * (far * CELL)) * (index % 8 < 4 ? 1.0 : 0.7071);
+        const float d = inside(there) ? known_depth(int2(there) / CELL) : -1.0;
+        if (d >= 0.0 && d <= g_near)
+            InterlockedMin(gs_closest, uint(far) << 8 | index);
+    }
+    if (gs_mixed == 0)
+    {
+        // As beside_near_thing, once for all of them.
+        const uint seed = gs_last[CACHE * CACHE / 2 + CACHE / 2];
+        const float2 there = middle + float2(int2((seed >> 8) & 255, seed & 255) - 128) * CELL;
+        const float4 m = g_last_depth.GatherRed(g_point, (there + (float2(index % 8, index / 8) - 3.5) * 3.0) / g_size);
+        if (max(max(m.x, m.y), max(m.z, m.w)) > g_near)
+            InterlockedOr(gs_mixed, 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float3 lines = 0.0;
+    float3 outlines = 0.0;
+    float3 outline_middle = 0.0;
+    if (gs_hole >= LINE_HOLE && gs_closest != 0xffffffff)
+    {
+        const uint side = gs_closest & 7;
+        const float shift = max(float(gs_closest >> 8) * CELL - 32.0, 0.0) * 1.5;
+        find_lines(middle + float2(SIDES[side]) * (side < 4 ? 1.0 : 0.7071) * shift, index, lines, outlines, outline_middle);
+    }
+    gs_lines[index] = lines;
+    gs_outlines[index] = outlines;
+    gs_middle[index] = outline_middle;
     GroupMemoryBarrierWithGroupSync();
 
     if (any(float2(id.xy) >= g_size))
@@ -583,6 +700,17 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
         last.x = max(last.x, b);
         if (a != 0) drawn.z = min(drawn.z, a);
         if (b != 0) last.z = min(last.z, b);
+    }
+
+    if (gs_mixed == 0)
+    {
+        // Most of the picture: a still place that both show. The own picture is what the rest would come to as well.
+        const Found still = trace_last(p, last.x, own_cell);
+        if (still.miss <= EXACT && !still.moves && !is_outline(g_last_depth, still.at, still.source_depth))
+        {
+            write(id.xy, show(sharp(g_last_color, still.at), float3(0.0, 1.0, 0.0)), still.depth);
+            return;
+        }
     }
 
     Found now = trace_drawn(p, asfloat(drawn.x));
@@ -696,9 +824,13 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
         write(id.xy, show(sharp(g_last_color, then.at), float3(0.0, 1.0, 1.0)), then.depth);
         return;
     }
-    const bool rough_now = now.miss <= ROUGH;
-    const bool rough_then = then.miss <= ROUGH;
-    if (!halo && (rough_now || rough_then))
+    bool rough_now = !halo && now.miss <= ROUGH;
+    bool rough_then = !halo && then.miss <= ROUGH;
+    if (rough_now && now.source_depth <= g_near)
+        rough_now = !beside_near_thing(g_depth, now.at, now.source_depth);
+    if (rough_then && then.source_depth <= g_near)
+        rough_then = !beside_near_thing(g_last_depth, then.at, then.source_depth);
+    if (rough_now || rough_then)
     {
         const bool take = rough_now && (!rough_then || now.depth >= then.depth);
         write(id.xy, take ? show(g_color.SampleLevel(g_linear, now.at / g_size, 0).rgb, float3(1.0, 1.0, 0.0))
@@ -709,32 +841,19 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
 
     // Neither picture has it: go on with the background beside it. The closest side decides which one, others help
     // if they are about as far away. Hands and weapons only if there is nothing else.
-    const int2 cell = int2(id.xy) / CELL;
     float side_depth[8];
     int side_steps[8];
     int closest = -1;
     [loop] for (int n = 0; n < 8; ++n)
     {
-        side_depth[n] = 1e30;
-        side_steps[n] = 0;
-        [loop] for (int s = 1; s <= HOLE_REACH; ++s)
-        {
-            const int2 k = cell + SIDES[n] * s;
-            const int2 further = k + SIDES[n] * MARGIN;
-            if (any(further < 0) || any(further >= cells))
-                break;
-            const float d = known_depth(k);
-            const float e = known_depth(further);
-            if (d < 0.0 || e < 0.0 || max(d, e) > min(d, e) * SIDE + g_edge) // not past the edge and its halo yet
-                continue;
-            side_depth[n] = max(d, e);
-            side_steps[n] = s + MARGIN;
-            const bool nearer_thing = closest >= 0 && side_depth[n] > g_near && side_depth[closest] <= g_near;
-            const bool behind = closest >= 0 && side_depth[n] <= g_near && side_depth[closest] > g_near;
-            if (closest < 0 || behind || (!nearer_thing && side_length(n, side_steps[n]) < side_length(closest, side_steps[closest])))
-                closest = n;
-            break;
-        }
+        const int s = to_edge(p, float2(SIDES[n] * CELL), g_edge, side_depth[n]);
+        side_steps[n] = s == 0 ? 0 : s + MARGIN;
+        if (s == 0)
+            continue;
+        const bool nearer_thing = closest >= 0 && side_depth[n] > g_near && side_depth[closest] <= g_near;
+        const bool behind = closest >= 0 && side_depth[n] <= g_near && side_depth[closest] > g_near;
+        if (closest < 0 || behind || (!nearer_thing && side_length(n, side_steps[n]) < side_length(closest, side_steps[closest])))
+            closest = n;
     }
 
     if (closest < 0) // nothing around either
@@ -761,11 +880,8 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
         weight += w;
     }
     color = weight > 0.0 ? color / weight : g_color.SampleLevel(g_linear, p / g_size, 0).rgb;
-    if (side_depth[closest] <= g_near)
-    {
-        float3 lines;
-        const float clear = along_lines(p, side_depth[closest], side_length(closest, side_steps[closest]) * CELL, lines);
-        color = lerp(color, lines, clear);
-    }
-    write(id.xy, show(color, float3(1.0, 0.0, 1.0)), side_depth[closest]);
+    float depth = side_depth[closest];
+    if (depth <= g_near)
+        along_lines(p, side_length(closest, side_steps[closest]) * CELL, color, depth);
+    write(id.xy, show(color, float3(1.0, 0.0, 1.0)), depth);
 }
