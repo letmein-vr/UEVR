@@ -71,6 +71,12 @@ public:
     };
     RenderedDepth afw_rendered_depth[2]{};
     vrmod::AFWObjectMotion& get_afw_object_motion() { return m_d3d12.m_afw_object_motion; }
+    vrmod::AFWEarlyVelocity& get_afw_early_velocity() { return m_d3d12.m_afw_early_velocity; }
+    vrmod::PassRecorder& get_pass_recorder() { return m_d3d12.m_pass_recorder; }
+    bool is_afw_recording() const { return m_d3d12.m_afw_recorder.is_recording(); }
+    bool is_afw_early_velocity_enabled() const {
+        return m_afw_early_velocity->value() && m_fix_object_motion_vector->value() && m_afw_edge_depth->value() != AFW_EDGE_DEPTH_OFF;
+    }
     int32_t get_afw_edge_depth() const { return m_afw_edge_depth->value(); }
 
     enum AFWWarpEngine : int32_t {
@@ -123,6 +129,7 @@ public:
 
     glm::dvec3 camera_data_origin{}; // the one cameraData and cameraDataForMV are relative to
     int last_update_camera_data_frame_count = 0;
+    std::mutex camera_data_mtx{}; // update_camera_data comes from whichever thread records the frame
     void update_camera_data(int frame_count);
 
     // Installs the frame warp plugin + D3D12/NGX hooks. Called at init when AFW is
@@ -1648,6 +1655,7 @@ private:
     const ModToggle::Ptr m_use_uint64{ModToggle::create(generate_name("AFW_UseUINT64"), false)};
     const ModToggle::Ptr m_clear_before_framewarp{ModToggle::create(generate_name("AFW_ClearBeforeFramewarp"), false)};
     const ModToggle::Ptr m_fix_object_motion_vector{ModToggle::create(generate_name("AFW_FixObjectMotionVector"), true)};
+    const ModToggle::Ptr m_afw_early_velocity{ModToggle::create(generate_name("AFW_FixLumenNoise"), true)};
     const ModSlider::Ptr m_fix_object_motion_range{ModSlider::create(generate_name("AFW_FixObjectMotionRange"), 0.0f, 10.0f, 3.0f)};
     const ModToggle::Ptr m_ultra_responsive{ModToggle::create(generate_name("AFW_UltraResponsive"), false)};
     const ModToggle::Ptr m_fix_moving_object_brightness_flickering{ModToggle::create(generate_name("AFW_FixMovingObjectBrightnessFlickering"), false)};
@@ -2228,6 +2236,7 @@ public:
             *m_sync_mode,
             *m_framewarp_mode,
             *m_fix_object_motion_vector,
+            *m_afw_early_velocity,
             *m_fix_object_motion_range,
             *m_ultra_responsive,
             *m_fix_moving_object_brightness_flickering,

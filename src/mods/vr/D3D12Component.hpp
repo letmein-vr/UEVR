@@ -32,6 +32,8 @@
 #include "NativeOpenXRArrayPolicy.hpp"
 #include "AFWEdgeDepth.hpp"
 #include "AFWObjectMotion.hpp"
+#include "AFWEarlyVelocity.hpp"
+#include "PassRecorder.hpp"
 #include "AFWRecorder.hpp"
 #include "AFWWarp.hpp"
 
@@ -48,9 +50,12 @@ public:
     EyeFrameBuffers m_eyeFrameBuffers;
     AFWEdgeDepth m_afw_edge_depth{};
     AFWObjectMotion m_afw_object_motion{};
+    AFWEarlyVelocity m_afw_early_velocity{};
     AFWWarp m_afw_warp{};
     bool m_last_warp_by_uevr{};
+    bool m_last_warp_repeated{};
     AFWRecorder m_afw_recorder{};
+    PassRecorder m_pass_recorder{};
 
 public:
     D3D12Component() 

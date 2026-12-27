@@ -41,6 +41,10 @@ public:
         glm::mat4 clip_to_other{0.0f};
         glm::mat4 other_to_clip{0.0f};
         glm::mat4 other_to_clip_attached{0.0f}; // for things that move along with the player
+
+        // The same frame once more: the game has shown something without drawing the world, as in a menu with a black
+        // background. The pictures of before show the world and are not used, and this one is not kept for afterwards.
+        bool repeated{};
     };
 
     // Records the pass and points depth / motion_vectors at the results. False = nothing recorded, use the originals.
@@ -101,7 +105,7 @@ public:
             has_other = other_desc.Width == width && other_desc.Height == height;
         }
         // For fill_gaps: that frame is also the last one the other eye was really rendered in.
-        m_history_valid = has_other && in.motion_from_same_eye && m_color_frame[other] == m_frame[other];
+        m_history_valid = has_other && !in.repeated && in.motion_from_same_eye && m_color_frame[other] == m_frame[other];
         if (m_history_valid) {
             const auto history_desc = m_color[other].pTexture->GetDesc();
             m_history_valid = history_desc.Width == width && history_desc.Height == height;
@@ -264,7 +268,7 @@ public:
                 std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
             }
             cmd_list->ResourceBarrier(num_barriers, barriers.data());
-            m_color_frame[eye] = in.frame;
+            m_color_frame[eye] = in.repeated ? -1 : in.frame;
         }
 
         depth = m_depth[eye];

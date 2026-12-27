@@ -47,6 +47,10 @@ call :CompileShader afw_object_motion cs MotionTiles
 call :CompileShader afw_object_motion cs SpreadTiles
 call :CompileShader afw_object_motion cs FixMotion
 call :CompileShader afw_object_motion cs HistoryMotion
+call :CompileShader afw_early_velocity cs MotionTiles
+call :CompileShader afw_early_velocity cs SpreadTiles
+call :CompileShader afw_early_velocity cs FixVelocity
+call :CompileShader afw_early_velocity cs PutBack
 call :CompileShader afw_history_tiles cs HistoryTiles
 call :CompileShader afw_warp cs Clear
 call :CompileShader afw_warp cs Seed

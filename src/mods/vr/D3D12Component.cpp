@@ -43,6 +43,10 @@
 #include "shaders/Compiled/afw_object_motion_SpreadTiles.inc"
 #include "shaders/Compiled/afw_object_motion_FixMotion.inc"
 #include "shaders/Compiled/afw_object_motion_HistoryMotion.inc"
+#include "shaders/Compiled/afw_early_velocity_MotionTiles.inc"
+#include "shaders/Compiled/afw_early_velocity_SpreadTiles.inc"
+#include "shaders/Compiled/afw_early_velocity_FixVelocity.inc"
+#include "shaders/Compiled/afw_early_velocity_PutBack.inc"
 #include "shaders/Compiled/afw_history_tiles_HistoryTiles.inc"
 #include "shaders/Compiled/afw_warp_Clear.inc"
 #include "shaders/Compiled/afw_warp_Seed.inc"
@@ -136,6 +140,49 @@ bool vrmod::AFWObjectMotion::setup(ID3D12Device* device) {
 
     m_descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     return true;
+}
+
+bool vrmod::AFWEarlyVelocity::setup(ID3D12Device* device) {
+    // Root descriptors only, see afw_early_velocity.hlsl.
+    std::array<D3D12_ROOT_PARAMETER, 8> parameters{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    for (UINT i = 0; i < 6; ++i) {
+        parameters[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        parameters[1 + i].Descriptor.ShaderRegister = i;
+    }
+    parameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+
+    D3D12_ROOT_SIGNATURE_DESC root_desc{};
+    root_desc.NumParameters = (UINT)parameters.size();
+    root_desc.pParameters = parameters.data();
+
+    d3d12::ComPtr<ID3DBlob> blob{};
+    d3d12::ComPtr<ID3DBlob> error{};
+    D3D12_HEAP_PROPERTIES upload_heap{};
+    upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    const auto constants_desc = buffer_desc((UINT64)NUM_SLOTS * CONSTANTS_SIZE);
+    const D3D12_RANGE no_read{};
+
+    const auto pipeline = [&](const void* code, size_t size, d3d12::ComPtr<ID3D12PipelineState>& pso, const wchar_t* name) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = m_root_signature.Get();
+        desc.CS = {code, size};
+        if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)))) {
+            return false;
+        }
+        pso->SetName(name);
+        return true;
+    };
+
+    return SUCCEEDED(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) &&
+           SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&m_root_signature))) &&
+           SUCCEEDED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &constants_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+               nullptr, IID_PPV_ARGS(&m_constants))) &&
+           SUCCEEDED(m_constants->Map(0, &no_read, (void**)&m_constants_data)) &&
+           pipeline(afw_early_velocity_MotionTiles, sizeof(afw_early_velocity_MotionTiles), m_tiles_pso, L"AFW Early Motion Tiles") &&
+           pipeline(afw_early_velocity_SpreadTiles, sizeof(afw_early_velocity_SpreadTiles), m_spread_pso, L"AFW Early Spread Tiles") &&
+           pipeline(afw_early_velocity_FixVelocity, sizeof(afw_early_velocity_FixVelocity), m_fix_pso, L"AFW Early Fix Velocity") &&
+           pipeline(afw_early_velocity_PutBack, sizeof(afw_early_velocity_PutBack), m_put_back_pso, L"AFW Early Put Back");
 }
 
 bool vrmod::AFWEdgeDepth::setup(ID3D12Device* device) {
@@ -5286,6 +5333,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             const auto& rendered = vr->afw_rendered_depth[nEye];
 
             AFWEdgeDepth::Input input{};
+            input.repeated = is_same_frame;
             input.color = &s_CurrentEyeFrameBuffer.color;
             input.depth = &vr->depthDesc[nEye];
             input.motion_vectors = &vr->motionVectorsDesc[nEye];
@@ -5384,8 +5432,10 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         }
 
         // The plugin keeps the last picture it was given. After frames it did not get, that one is too old to use.
-        const bool plugin_history_stale = m_last_warp_by_uevr;
+        // The same goes for a frame shown again without the world, and for the first one after it.
+        const bool plugin_history_stale = m_last_warp_by_uevr || is_same_frame || m_last_warp_repeated;
         m_last_warp_by_uevr = warped_by_uevr;
+        m_last_warp_repeated = is_same_frame;
 
         if (warped_by_uevr) {
             record(otherEyeFrameBuffer.color, AFWRecorder::WARPED);

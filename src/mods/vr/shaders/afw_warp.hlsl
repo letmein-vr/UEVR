@@ -332,7 +332,10 @@ bool seen_through(float2 p, float depth, float reach)
     float3 at;
     if (!project(g_to_drawn, p, depth, at) || !inside(at.xy))
         return false;
-    float front = 0.0;
+    // Mostly the thing itself is still there.
+    float front = g_depth.Load(int3(texel(at.xy), 0));
+    if (front * GONE + g_edge >= at.z)
+        return false;
     [unroll] for (int i = 0; i < 9; ++i)
     {
         const float2 o = float2(i % 3, i / 3) - 1.0;
@@ -448,6 +451,7 @@ groupshared uint gs_hole; // cells around here neither picture has
 groupshared float3 gs_lines[GROUP * GROUP];    // what is on the background
 groupshared float3 gs_outlines[GROUP * GROUP]; // where one background ends and another begins
 groupshared float3 gs_middle[GROUP * GROUP];   // of the outlines: sum of the places, weight
+groupshared float3 gs_sums[GROUP * 3];          // of the three above, by rows
 groupshared uint gs_closest;                   // cells, and which thread found it
 
 static const float LINE_STEP = 9.0; // px between the samples find_lines looks at
@@ -616,11 +620,11 @@ void along_lines(float2 p, float closest_px, inout float3 color, inout float dep
     float3 lines = 0.0;
     float3 outlines = 0.0;
     float3 middle = 0.0;
-    [loop] for (uint i = 0; i < uint(GROUP * GROUP); ++i)
+    [unroll] for (uint i = 0; i < uint(GROUP); ++i)
     {
-        lines += gs_lines[i];
-        outlines += gs_outlines[i];
-        middle += gs_middle[i];
+        lines += gs_sums[i * 3];
+        outlines += gs_sums[i * 3 + 1];
+        middle += gs_sums[i * 3 + 2];
     }
 
     float3 c;
@@ -731,6 +735,20 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
     gs_lines[index] = lines;
     gs_outlines[index] = outlines;
     gs_middle[index] = outline_middle;
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_hole >= LINE_HOLE && index < uint(GROUP))
+    {
+        lines = outlines = outline_middle = 0.0;
+        [unroll] for (uint r = index * GROUP; r < (index + 1) * GROUP; ++r)
+        {
+            lines += gs_lines[r];
+            outlines += gs_outlines[r];
+            outline_middle += gs_middle[r];
+        }
+        gs_sums[index * 3] = lines;
+        gs_sums[index * 3 + 1] = outlines;
+        gs_sums[index * 3 + 2] = outline_middle;
+    }
     GroupMemoryBarrierWithGroupSync();
 
     if (any(float2(id.xy) >= g_size))
