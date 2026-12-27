@@ -2,6 +2,7 @@
 
 #include <map>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 
 #include <Windows.h>
@@ -204,6 +205,7 @@ private:
 private:
     std::recursive_mutex m_mux{};
     std::map<std::string, HMODULE> m_plugins{};
+    std::set<std::string> m_kept_plugins{}; // left running by the last unload, see attempt_unload_plugins
     std::map<std::string, std::string> m_plugin_load_errors{};
     std::map<std::string, std::string> m_plugin_load_warnings{};
 

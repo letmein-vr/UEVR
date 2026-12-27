@@ -1801,6 +1801,21 @@ std::shared_ptr<PluginLoader>& PluginLoader::get() {
     return instance;
 }
 
+namespace {
+// Plugins that abort the game when they are initialized a second time. TrueGear_bridge_UE starts a worker thread that it
+// never stops: the thread keeps the DLL loaded through FreeLibrary, and its next uevr_plugin_initialize assigns a new
+// std::thread over the running one (std::terminate). It has one callback and no hooks, so it can just keep running.
+bool cannot_be_reinitialized(const std::string& name) {
+    return name == "TrueGear_bridge_UE";
+}
+
+bool is_in_module(HMODULE module, const void* address) {
+    HMODULE owner{};
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+               static_cast<LPCSTR>(address), &owner) && owner == module;
+}
+}
+
 void PluginLoader::early_init() try {
     namespace fs = std::filesystem;
 
@@ -1833,6 +1848,11 @@ void PluginLoader::early_init() try {
             auto&& path = entry.path();
 
             if (path.has_extension() && path.extension() == ".dll") {
+                if (m_kept_plugins.contains(path.stem().string())) {
+                    spdlog::info("[PluginLoader] {} is still running, not loaded again", path.stem().string());
+                    continue;
+                }
+
                 auto module = LoadLibrary(path.string().c_str());
 
                 if (module == nullptr) {
@@ -1891,6 +1911,12 @@ std::optional<std::string> PluginLoader::on_initialize_d3d_thread() {
     for (auto it = m_plugins.begin(); it != m_plugins.end();) {
         auto name = it->first;
         auto mod = it->second;
+
+        if (m_kept_plugins.contains(name)) {
+            ++it;
+            continue;
+        }
+
         auto required_version_fn = (UEVR_PluginRequiredVersionFn)GetProcAddress(mod, "uevr_plugin_required_version");
 
         if (required_version_fn == nullptr) {
@@ -1943,6 +1969,12 @@ std::optional<std::string> PluginLoader::on_initialize_d3d_thread() {
     for (auto it = m_plugins.begin(); it != m_plugins.end();) {
         auto name = it->first;
         auto mod = it->second;
+
+        if (m_kept_plugins.contains(name)) {
+            ++it;
+            continue;
+        }
+
         auto init_fn = (UEVR_PluginInitializeFn)GetProcAddress(mod, "uevr_plugin_initialize");
 
         if (init_fn == nullptr) {
@@ -1977,8 +2009,20 @@ void PluginLoader::attempt_unload_plugins() {
     {
         std::unique_lock _{m_api_cb_mtx};
 
+        m_kept_plugins.clear();
+
+        for (const auto& [name, _module] : m_plugins) {
+            if (cannot_be_reinitialized(name)) {
+                spdlog::info("[PluginLoader] {} cannot be reloaded, it keeps running until the game is restarted", name);
+                m_kept_plugins.insert(name);
+            }
+        }
+
         for (auto& callbacks : m_plugin_callback_lists) {
-            callbacks->clear();
+            std::erase_if(*callbacks, [this](const auto& cb) {
+                return std::none_of(m_kept_plugins.begin(), m_kept_plugins.end(),
+                    [&](const auto& name) { return is_in_module(m_plugins[name], cb); });
+            });
         }
 
         {
@@ -2019,11 +2063,14 @@ void PluginLoader::attempt_unload_plugins() {
             m_inline_hooks.clear();
         }
 
-        for (auto& pair : m_plugins) {
-            FreeLibrary(pair.second);
-        }
+        std::erase_if(m_plugins, [this](const auto& pair) {
+            if (m_kept_plugins.contains(pair.first)) {
+                return false;
+            }
 
-        m_plugins.clear();
+            FreeLibrary(pair.second);
+            return true;
+        });
     }
 
     // Done because we remove all the callbacks which Lua uses
