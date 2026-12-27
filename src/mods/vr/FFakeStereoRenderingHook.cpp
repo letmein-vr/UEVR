@@ -25169,6 +25169,97 @@ bool FFakeStereoRenderingHook::refresh_ghosting_fix_owner(GhostingFixPair& pair,
     return true;
 }
 
+// "Same Exposure For Both Eyes". With one view per frame each eye has its own FSceneViewState, and so its own automatic
+// exposure: standing close to something the eyes see different things, and one gets up to 40 % brighter than the other
+// (Townfall). In normal stereo Unreal points FSceneView::EyeAdaptationViewState of the second eye at the first eye's state;
+// every exposure function goes through that pointer, and FViewInfo copies it. This does the same for the remapped right eye.
+// Game thread only (FSceneView constructor).
+namespace shared_exposure {
+constexpr uint32_t first_offset = 0x100; // FSceneView::State itself is right at the start and must stay
+constexpr uint32_t last_offset = 0x2800;
+constexpr size_t constructor_size = 0x1000;
+constexpr uint32_t required_matches = 3;
+constexpr uint32_t report_after = 1000;
+
+// Where the constructor itself stores a pointer into the view: mov [register + disp32], register64. The view also holds
+// a copy of its init options with the same state in it; that copy is made by another function and must not be touched.
+std::vector<uint32_t> find_stored_offsets(uintptr_t constructor) {
+    std::vector<uint32_t> offsets{};
+
+    if (!is_readable_process_range(constructor, constructor_size)) {
+        return offsets;
+    }
+
+    const auto code = reinterpret_cast<const uint8_t*>(constructor);
+
+    for (size_t i = 0; i + 7 <= constructor_size; ++i) {
+        const bool is_store = (code[i] & 0xF8) == 0x48 && code[i + 1] == 0x89 && (code[i + 2] & 0xC0) == 0x80 && (code[i + 2] & 7) != 4;
+
+        if (!is_store) {
+            continue;
+        }
+
+        uint32_t offset{};
+        std::memcpy(&offset, code + i + 3, sizeof(offset));
+
+        if (offset >= first_offset && offset < last_offset && offset % sizeof(uintptr_t) == 0 &&
+            std::find(offsets.begin(), offsets.end(), offset) == offsets.end())
+        {
+            offsets.push_back(offset);
+        }
+    }
+
+    return offsets;
+}
+
+void apply(uintptr_t view, uintptr_t left_state, uintptr_t right_state, uintptr_t constructor) {
+    static uint32_t exposure_offset{};
+    static uint32_t candidate{};
+    static uint32_t matches{};
+    static uint32_t attempts{};
+
+    if (exposure_offset == 0) {
+        static const auto stored_offsets = find_stored_offsets(constructor);
+
+        // The pointer stays empty in views without automatic exposure (menus), so the search goes on until it shows up.
+        uint32_t found{};
+        uint32_t count{};
+
+        for (const auto offset : stored_offsets) {
+            uintptr_t value{};
+
+            if (safe_read_value(view + offset, value) && value == right_state) {
+                found = offset;
+                ++count;
+            }
+        }
+
+        if (count == 1) {
+            matches = found == candidate ? matches + 1 : 1;
+            candidate = found;
+        }
+
+        if (count != 1 || matches < required_matches) {
+            if (++attempts == report_after) {
+                spdlog::warn("[SharedExposure] No exposure pointer in the view so far ({} places checked, {} hits), both eyes keep their own exposure",
+                    stored_offsets.size(), count);
+            }
+
+            return;
+        }
+
+        exposure_offset = candidate;
+        spdlog::info("[SharedExposure] Active, the right eye uses the left eye's exposure (FSceneView+0x{:x})", exposure_offset);
+    }
+
+    auto& exposure_state = *reinterpret_cast<uintptr_t*>(view + exposure_offset);
+
+    if (exposure_state == right_state) {
+        exposure_state = left_state;
+    }
+}
+}
+
 // FSceneView constructor hook
 sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView* view, sdk::FSceneViewInitOptions* init_options, void* a3, void* a4) {
     if (borderlands4_is_current_game()) {
@@ -26537,6 +26628,15 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor_impl(sdk::FScen
     last_index++;
 
     auto result = g_hook->m_sceneview_data.constructor_hook.unsafe_call<sdk::FSceneView*>(view, init_options, a3, a4);
+
+    if (result != nullptr && vr->is_sharing_exposure_between_eyes() &&
+        (ghosting_state == GhostingFixState::Active || ghosting_state == GhostingFixState::NaturallySeparated) &&
+        init_options->get_scene_state() == ghosting_pair.eye_state[1] && ghosting_pair.eye_state[0] != ghosting_pair.eye_state[1] &&
+        is_valid_scene_state(ghosting_pair.eye_state[0]))
+    {
+        shared_exposure::apply((uintptr_t)result, (uintptr_t)ghosting_pair.eye_state[0], (uintptr_t)ghosting_pair.eye_state[1],
+            g_hook->m_sceneview_data.constructor_hook.target_address());
+    }
 
     if (vr->is_native_stereo_fix_enabled()) {
         auto& native_views = g_hook->m_sceneview_data.native_stereo_views;

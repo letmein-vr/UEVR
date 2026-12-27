@@ -252,7 +252,7 @@ public:
         constants.prev_view_to_clip_now = glm::transpose(space_to_clip);
         constants.history_turn = glm::transpose(glm::mat4{world_to_space * before.space_to_world});
         begin(cmd_list);
-        run(renderer, cmd_list, m_history_pso.Get(), constants, {}, {&now.tiles[LAST], nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        run(renderer, cmd_list, m_history_pso.Get(), constants, {}, {&now.tiles[LAST], nullptr, nullptr, nullptr, nullptr, &before.tiles[STILL_MOTION], nullptr,
             &before.tiles[LAST], &before.tiles[STILL]}, nullptr, {&m_history[0], &m_history[1]}, tiles_x, tiles_y);
 
         out.moved = &m_history[0];

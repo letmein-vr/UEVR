@@ -53,10 +53,15 @@ static const float EXACT = 0.75;      // px
 static const float EXACT_MOVED = 1.5; // px, for hands and weapons in the own picture: their motion is known less exactly
 static const float ROUGH = 4.0;       // px
 static const float TORN = 8.0;        // px, gap between a hand and a weapon that move differently
+static const float RESTS = 0.25;       // px, own motion of a near thing that stands still
+static const float WORLD_SHARE = 0.35;
+static const float WORLD_MOST = 4.0;  // px
 static const int ROUNDS = 5;
 static const int CELL = 2;
 static const int MOTION_TILE = 8;
 static const int HOLE_REACH = 110;    // cells
+static const int SHINE_TAPS = 5;
+static const float SHINE_STEP = 6.0;  // px
 
 // The debug tints: red, green = both pictures fit, the drawn eye / the own picture was taken; orange, cyan = only that one
 // fits; yellow = not quite; blue = gap between a hand and a weapon; magenta = neither has it.
@@ -119,7 +124,26 @@ bool advance(float2 p, float depth, out float3 now, out bool moves)
                 const float4 clip = mul(g_space_to_made, float4(at - moved.xyz - cross(g_turn.Load(int3(tile, 0)).xyz, at), 1.0));
                 if (clip.w <= 0.0)
                     return false;
-                now = float3(float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5) * g_size, clip.z / clip.w);
+                const float3 there = float3(float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5) * g_size, clip.z / clip.w);
+                // A window close by has a velocity and still stands: what is behind the glass is somewhere else for the
+                // drawn eye, and would jump to and fro between the made and the drawn pictures of this eye.
+                if (length(there.xy - now.xy) < RESTS)
+                {
+                    moves = false;
+                    return true;
+                }
+                if (moved.w > 1.5) // a hand that reaches into the world: what moved much less than the hand is the world
+                {
+                    float3 before;
+                    const float2 its_mv = g_last_mv.Load(int3(texel(p), 0)) * g_mv_to_px;
+                    const float limit = clamp(length(there.xy - now.xy) * WORLD_SHARE, g_still, WORLD_MOST);
+                    if (project(g_last_to_prev, p, depth, before) && length(its_mv - (before.xy - p)) <= limit)
+                    {
+                        moves = false;
+                        return true;
+                    }
+                }
+                now = there;
                 return true;
             }
         }
@@ -375,6 +399,9 @@ static const float LINE_NOISE = 0.01;
 static const float LINE_SLACK = 4.0; // a wire in front of the sky still counts as the same background
 static const float SIDE = 1.5;     // depths this close are the same background, however rough
 
+// Close to the eye a hand and what it reaches into are only centimetres apart.
+float side_ratio(float depth) { return depth > g_near ? GONE : SIDE; }
+
 float side_length(int side, int steps) { return steps * (side < 4 ? 1.0 : 1.4142); }
 
 // Depth in a cell of the made eye, -1 = nothing landed there.
@@ -394,15 +421,16 @@ bool known_color(float2 p, float depth, float slack, out float3 color)
     if (!inside(p))
         return false;
     const float d = known_depth(int2(p) / CELL);
-    if (d < 0.0 || max(d, depth) > min(d, depth) * SIDE + slack)
+    const float ratio = side_ratio(depth);
+    if (d < 0.0 || max(d, depth) > min(d, depth) * ratio + slack)
         return false;
     float3 at;
-    if (project(g_to_drawn, p, d, at) && inside(at.xy) && max(at.z, g_depth.Load(int3(texel(at.xy), 0))) <= at.z * SIDE + g_edge)
+    if (project(g_to_drawn, p, d, at) && inside(at.xy) && max(at.z, g_depth.Load(int3(texel(at.xy), 0))) <= at.z * ratio + g_edge)
     {
         color = g_color.SampleLevel(g_linear, at.xy / g_size, 0).rgb;
         return true;
     }
-    if (project(g_to_last, p, d, at) && inside(at.xy) && g_last_depth.Load(int3(texel(at.xy), 0)) <= at.z * SIDE + g_edge)
+    if (project(g_to_last, p, d, at) && inside(at.xy) && g_last_depth.Load(int3(texel(at.xy), 0)) <= at.z * ratio + g_edge)
     {
         color = g_last_color.SampleLevel(g_linear, at.xy / g_size, 0).rgb;
         return true;
@@ -620,6 +648,29 @@ void along_lines(float2 p, float closest_px, inout float3 color, inout float dep
         color = lerp(color, c, smoothstep(0.4, 0.7, clear));
 }
 
+// How a near thing shines depends on the eye. Its place comes from the drawn eye, but with that eye's highlights it would
+// flicker: this one shows its own again in the next frame. The difference in brightness around it, without the detail.
+float3 own_shine(float2 drawn_at, float drawn_depth, float2 last_at, float last_depth)
+{
+    float3 sum = 0.0;
+    float count = 0.0;
+    [loop] for (int i = 0; i < SHINE_TAPS * SHINE_TAPS; ++i)
+    {
+        const float2 o = float2(i % SHINE_TAPS - SHINE_TAPS / 2, i / SHINE_TAPS - SHINE_TAPS / 2) * SHINE_STEP;
+        const float2 a = drawn_at + o;
+        const float2 b = last_at + o;
+        if (any(min(a, b) < 0.0) || any(max(a, b) >= g_size))
+            continue;
+        const float da = g_depth.Load(int3(int2(a), 0));
+        const float db = g_last_depth.Load(int3(int2(b), 0));
+        if (max(da, drawn_depth) > min(da, drawn_depth) * CONTINUOUS || max(db, last_depth) > min(db, last_depth) * CONTINUOUS)
+            continue;
+        sum += g_last_color.SampleLevel(g_linear, b / g_size, 0).rgb - g_color.SampleLevel(g_linear, a / g_size, 0).rgb;
+        count += 1.0;
+    }
+    return sum / max(count, 1.0);
+}
+
 [numthreads(GROUP, GROUP, 1)]
 void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_group : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
@@ -800,6 +851,7 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
     if (has_now && has_then)
     {
         bool take_now;
+        float3 shine = 0.0;
         if (same_depth(now.depth, then.depth))
         {
             // What moves is where the drawn eye shows it; its place in the own picture is a prediction. But along an outline
@@ -807,10 +859,12 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
             const bool now_outline = is_outline(g_depth, now.at, now.source_depth);
             const bool then_outline = is_outline(g_last_depth, then.at, then.source_depth);
             take_now = halo || (then.moves ? !(now.steep || (now_outline && !then_outline)) : (then_outline && !now_outline));
+            if (take_now && min(now.source_depth, then.source_depth) > g_near)
+                shine = own_shine(now.at, now.source_depth, then.at, then.source_depth);
         }
         else
             take_now = now.depth > then.depth; // else only this eye sees it: seen_through did not drop it
-        write(id.xy, take_now ? show(sharp(g_color, now.at), float3(1.0, 0.0, 0.0)) : show(sharp(g_last_color, then.at), float3(0.0, 1.0, 0.0)),
+        write(id.xy, take_now ? show(saturate(sharp(g_color, now.at) + shine), float3(1.0, 0.0, 0.0)) : show(sharp(g_last_color, then.at), float3(0.0, 1.0, 0.0)),
             take_now ? now.depth : then.depth);
         return;
     }
@@ -862,11 +916,23 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
         return;
     }
 
+    if (side_depth[closest] > g_near)
+    {
+        // Only near things around: the one behind goes on, a hand in front of it does not.
+        const float reach = side_length(closest, side_steps[closest]) * 4.0;
+        [loop] for (int b = 0; b < 8; ++b)
+        {
+            if (side_steps[b] != 0 && side_length(b, side_steps[b]) <= reach && side_depth[b] * GONE < side_depth[closest])
+                closest = b;
+        }
+    }
+
     float3 color = 0.0;
     float weight = 0.0;
+    const float ratio = side_ratio(side_depth[closest]);
     [loop] for (int m = 0; m < 8; ++m)
     {
-        if (side_steps[m] == 0 || max(side_depth[m], side_depth[closest]) > min(side_depth[m], side_depth[closest]) * SIDE + g_edge)
+        if (side_steps[m] == 0 || max(side_depth[m], side_depth[closest]) > min(side_depth[m], side_depth[closest]) * ratio + g_edge)
             continue;
         // Mirrored there, which keeps its texture; a repeated edge would show as streaks.
         const float2 edge = p + float2(SIDES[m] * side_steps[m] * CELL);

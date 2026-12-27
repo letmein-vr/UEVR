@@ -970,6 +970,10 @@ public:
             !is_stereo_emulation_enabled();
     }
 
+    bool is_sharing_exposure_between_eyes() const {
+        return m_share_exposure->value();
+    }
+
     bool is_ghosting_fix_bootstrap_enabled() const {
         return m_ghosting_fix_bootstrap_view_states->value();
     }
@@ -1826,6 +1830,7 @@ private:
     const ModSlider::Ptr m_depth_scale{ ModSlider::create(generate_name("DepthScale"), 0.01f, 1.0f, 1.0f) };
 
     const ModToggle::Ptr m_ghosting_fix{ ModToggle::create(generate_name("GhostingFix"), true) };
+    const ModToggle::Ptr m_share_exposure{ ModToggle::create(generate_name("ShareExposureBetweenEyes"), false) };
     const ModToggle::Ptr m_ghosting_fix_bootstrap_view_states{ ModToggle::create(generate_name("GhostingFixBootstrapViewStates"), false) };
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
@@ -2163,6 +2168,7 @@ public:
             *m_custom_z_near_enabled,
             *m_ghosting_fix,
             *m_ghosting_fix_bootstrap_view_states,
+            *m_share_exposure,
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,

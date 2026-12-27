@@ -8,6 +8,7 @@
 #include <fstream>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <cwctype>
 #include <filesystem>
 #include <iomanip>
@@ -280,6 +281,10 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
     auto render_frame_count = vr->get_render_frame_count();
     EyeIndex nEye = (render_frame_count % 2 == 0) ? EyeLeft : EyeRight;
     bool isNeverDLSS = vr->is_never_dlss();
+    // Lumen's front layer translucency normals (Townfall) have the velocity texture's format, size and transitions, and
+    // replaced it in half of the frames. UE5 always creates the velocity texture with UAV access and those normals never:
+    // while matches with UAV access show up, ones without it are something else. Without any, everything is taken as before.
+    static std::atomic<int> lastUAVVelocityFrame{-1000};
     for (int i = 0; i < NumBarriers; i++) {
         auto& barrier = pBarriers[i];
         if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !barrier.Transition.pResource || 
@@ -292,7 +297,15 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
                 (barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET || barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)) {
                 if ((desc.Width == vr->renderSize[0] || vr->renderSize[0] == 0) &&
                     (desc.Height == vr->renderSize[1] || vr->renderSize[1] == 0)) {
-                    velocityCandidate = barrier.Transition.pResource;
+                    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+                        lastUAVVelocityFrame.store(render_frame_count, std::memory_order_relaxed);
+                        velocityCandidate = barrier.Transition.pResource;
+                    } else if (static_cast<uint32_t>(render_frame_count - lastUAVVelocityFrame.load(std::memory_order_relaxed)) > 100) {
+                        velocityCandidate = barrier.Transition.pResource;
+                    } else {
+                        SPDLOG_INFO_ONCE("[AFW] Ignoring a texture that only looks like the velocity texture ({}x{}, no UAV access)",
+                            desc.Width, desc.Height);
+                    }
                 }
             }
         } else if (isNeverDLSS && desc.Format == DXGI_FORMAT_R16G16_FLOAT) {
@@ -9770,6 +9783,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         }
         if (m_ghosting_fix->value()) {
             ImGui::Indent();
+            m_share_exposure->draw("Same Exposure For Both Eyes");
+            ImGui::TextWrapped(
+                "For games with automatic exposure where one eye is brighter than the other, or AFW shows brightness edges close to "
+                "objects. UE5 only; does nothing if the engine's exposure pointer is not found.");
             m_ghosting_fix_bootstrap_view_states->draw("Bootstrap Separate View States");
             ImGui::TextWrapped(
                 "Default is remap-only for safety. Enable bootstrap only if Ghosting Fix stays inactive/"

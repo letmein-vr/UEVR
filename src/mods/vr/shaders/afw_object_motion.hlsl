@@ -62,6 +62,8 @@ static const float REACH = 1.5;     // metres, held things
 static const float SAME_DEPTH = 0.03;
 static const int DIRECTIONS = 16;
 static const int ENCLOSED = 10;     // of the directions
+static const float WALK = 0.01;     // metres in a frame
+static const float CLEAR = 0.002;   // motion in a frame, of the distance: 3 px or so
 
 int2 clamp_texel(int2 k)
 {
@@ -288,10 +290,14 @@ void SpreadTiles(uint3 id : SV_DispatchThreadID)
                 const float4 its_last = g_tile_last.Load(int3(k, 0));
                 const float4 its_before = g_tile_before.Load(int3(k, 0));
 
-                if (find_before > 0 && its_before.w > 0.0 && abs(its_last.w - last.w) < 0.35 * last.w)
+                const float3 differs = its_last.xyz - last.xyz;
+                // Two frames in a row take unequally long, so while the player walks the last one says too little about the one
+                // before. An arm close to the eye is much nearer where only this eye sees it, but it moves alike.
+                const bool alike = length(last.xyz) > WALK && length(differs) < 0.1 * length(last.xyz);
+                if (find_before > 0 && its_before.w > 0.0 && (alike || abs(its_last.w - last.w) < 0.35 * last.w))
                 {
                     // The same thing moved alike in the last frame too.
-                    const float3 apart = (its_last.xyz - last.xyz) / 0.01;
+                    const float3 apart = differs / 0.01;
                     add(spread, tile_position(k, its_last.w), its_before.xyz, 1.0 / (float(s) * (1.0 + dot(apart, apart))));
                     --find_before;
                 }
@@ -384,9 +390,9 @@ void FixMotion(uint3 id : SV_DispatchThreadID)
     else
     {
         const float4 around = g_still_motion.Load(int3(nearest / TILE, 0));
-        if (around.w == 0.0)
-            return;
-        moved = around.xyz + cross(g_still_turn.Load(int3(nearest / TILE, 0)).xyz, still);
+        // Else it is the world and stands still. The plugin gives it the motion of a hand that covered it for the other eye.
+        if (around.w != 0.0)
+            moved = around.xyz + cross(g_still_turn.Load(int3(nearest / TILE, 0)).xyz, still);
     }
 
     const float4 then = mul(g_prev_view_to_clip, float4(still + moved, 1.0));
@@ -397,7 +403,9 @@ void FixMotion(uint3 id : SV_DispatchThreadID)
 }
 
 // For the gap fill: how near things in the other eye's previous frame moved since. Tiles of that image.
-// Position now = position - (g_out0 + cross(g_out1, position)); g_out0.w = known.
+// Position now = position - (g_out0 + cross(g_out1, position)); g_out0.w = known, 2 = and in the
+// frame before it moved clearly past something in the same tile that has no velocity, so motion vectors tell them apart.
+// g_still_motion is that of the other eye's previous frame here.
 [numthreads(8, 8, 1)]
 void HistoryMotion(uint3 id : SV_DispatchThreadID)
 {
@@ -411,6 +419,8 @@ void HistoryMotion(uint3 id : SV_DispatchThreadID)
     // How far away the thing in this tile is and how it moved until then. Along an outline: in the tiles beside it.
     float distance = 0.0;
     float3 guess = 0.0;
+    bool stands = false;
+    bool mixed = false;
     [unroll] for (int n = 0; n < 9; ++n)
     {
         const int i = (n + 4) % 9;
@@ -421,10 +431,20 @@ void HistoryMotion(uint3 id : SV_DispatchThreadID)
         {
             distance = last.w > 0.0 ? last.w : still;
             guess = last.xyz;
+            mixed = last.w > 0.0 && still > 0.0 && length(last.xyz) > CLEAR * last.w;
+            stands = last.w == 0.0 && g_still_motion.Load(int3(k, 0)).w == 0.0;
         }
     }
     if (distance == 0.0)
         return;
+
+    // Without a velocity it is the world, unless a moving thing surrounds it. The hand that reaches into it is just as far
+    // away, and must not take it along.
+    if (stands)
+    {
+        g_out0[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
 
     // Where it should be in this frame, and what moves there.
     const float2 uv = ((float2(id.xy) + 0.5) * TILE - g_other_jitter) / g_other_size;
@@ -436,6 +456,7 @@ void HistoryMotion(uint3 id : SV_DispatchThreadID)
     const float expected = distance_of(clip.z / clip.w);
     const float2 middle = (to_uv(clip) * g_in_size + g_jitter) / TILE;
     const int2 tiles_now = int2(ceil(g_in_size / TILE));
+    const float3 guess_now = mul((float3x3)g_history_turn, guess);
     Rigid motion = (Rigid)0;
 
     [loop] for (int j = 0; j < DIRECTIONS; ++j)
@@ -454,7 +475,8 @@ void HistoryMotion(uint3 id : SV_DispatchThreadID)
                 continue;
 
             const float4 last = g_tile_last.Load(int3(k, 0));
-            if (last.w > 0.0 && abs(last.w - expected) < 0.35 * expected)
+            const bool alike = length(guess_now) > WALK && length(last.xyz - guess_now) < 0.5 * length(guess_now); // as in SpreadTiles
+            if (last.w > 0.0 && (alike || abs(last.w - expected) < 0.35 * expected))
             {
                 add(motion, tile_position(k, last.w) + last.xyz, last.xyz, 1.0 / (s + 0.5));
                 --wanted;
@@ -469,6 +491,6 @@ void HistoryMotion(uint3 id : SV_DispatchThreadID)
     float3 turn;
     // The tiles are only millimetres apart on a weapon close to the eye.
     solve(motion, 0.002, moved, turn);
-    g_out0[id.xy] = float4(moved, 1.0);
+    g_out0[id.xy] = float4(moved, mixed ? 2.0 : 1.0);
     g_out1[id.xy] = float4(turn, 0.0);
 }
