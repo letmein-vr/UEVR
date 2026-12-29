@@ -1,3 +1,4 @@
+#include "../src/mods/vr/Appointments.hpp"
 #include "../lua-api/lib/include/ScriptGcPacer.hpp"
 #include "../lua-api/lib/include/ScriptMemory.hpp"
 #include "mods/vr/QuadViews.hpp"
@@ -210,6 +211,24 @@ static void test_paired_passes() {
 
 int main(int argc, char** argv) {
     test_paired_passes();
+    { // The pace with OFXR-Bridge's frame generation off: fast frames come one per step, slow ones wait for nothing, a late one is no reason to hurry.
+        constexpr int64_t STEP = 11'111'111;
+        Appointments pace{};
+        int64_t now = 1'000'000'000, last = pace.next(now, STEP);
+        EXPECT(last == now);
+        const auto begun = last;
+        for (int i = 0; i < 900; ++i) { now = last + 7'000'000 + i % 5 * 500'000; const auto at = pace.next(now, STEP); EXPECT(at >= now && at - last >= STEP * 99 / 100 && at - last <= STEP); last = at; }
+        const double rate = 900e9 / double(last - begun);
+        EXPECT(rate > 90 && rate < 91);
+        for (int i = 0; i < 50; ++i) { now = last + 14'000'000; last = pace.next(now, STEP); EXPECT(last == now); }
+        now = last + 90'000'000; last = pace.next(now, STEP); EXPECT(last == now); // A long frame,
+        for (int i = 0; i < 5; ++i) { const auto at = pace.next(last + 2'000'000, STEP); EXPECT(at - last >= STEP * 99 / 100); last = at; } // and no burst after it.
+        // Frames of the headset's own length with a late one now and then: the delay wears off, so none is held back for good.
+        int64_t held{}, due = last;
+        for (int i = 0; i < 2000; ++i) { due += STEP; const auto ready = due + (i % 50 == 0 ? 3'000'000 : 0), at = pace.next(ready, STEP); if (i % 50 == 49) { held = std::max(held, at - ready); } }
+        EXPECT(held < 500'000);
+        pace.forget(); EXPECT(pace.next(5, STEP) == 5);
+    }
     { // Copies out of upload memory: every length and alignment, nothing written past the end.
         alignas(64) uint8_t from[400]{}, to[400]{};
         for (size_t i = 0; i < sizeof(from); ++i) { from[i] = uint8_t(i * 7 + 3); }

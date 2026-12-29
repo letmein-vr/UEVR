@@ -2,6 +2,7 @@
 
 #include "vr/BridgeCamera.hpp"
 #include "vr/EmptyFrameGuard.hpp"
+#include "vr/BridgeState.hpp"
 #include "vr/QuadViewGaze.hpp"
 #include "vr/NativeOpenXRArrayPolicy.hpp"
 #include "vr/ControllerTouchBindings.hpp"
@@ -477,7 +478,7 @@ uintptr_t hookVtable(void* target, int index, void* detours) {
     return origFunc;
 }
 
-bool VR::is_quad_split_wanted() const { return m_quad_split->value() && uevr::quad_views::bridge_camera::ready(); }
+bool VR::is_quad_split_wanted() const { return m_quad_split->value() && uevr::quad_views::bridge_camera::ready() && uevr::quad_views::BridgeState::get().state() == uevr::quad_views::BridgeState::GENERATING; }
 
 std::shared_ptr<VR>& VR::get() {
     //static std::shared_ptr<VR> instance = std::make_shared<VR>();
