@@ -2347,13 +2347,21 @@ void D3D12Component::composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_R
     }
     std::scoped_lock lock{commands.mtx};
     m_quad_view_compositor.set_tint(uevr::quad_views::g_test_warp_tint.load(std::memory_order_relaxed));
-    bool split = vr->is_quad_split_wanted() && !drawn->eye && uevr::quad_views::can_split(drawn->layout);
+    bool split = vr->is_quad_split_wanted() && !drawn->both_centres && uevr::quad_views::can_split(drawn->layout);
     if (split && !m_quad_view_compositor.sheets_fit(drawn->layout)) {
         for (auto& c : m_quad_view_commands) { c.wait(INFINITE); }
         m_openxr.wait_for_quad_split();
         split = m_quad_view_compositor.setup_sheets(g_framework->get_d3d12_hook()->get_device(), drawn->layout);
     }
-    if (m_quad_view_compositor.record(commands.cmd_list.Get(), *drawn, state, split)) {
+    // Once the two pictures are being handed over, only the window on the desktop shows the whole eyes.
+    const bool plain = split && presented && m_quad_split_works;
+    m_quad_split_works = false;
+    if (m_quad_view_compositor.record(commands.cmd_list.Get(), *drawn, state, split, plain, split && presented && drawn->eye)) {
+        if (split && drawn->eye) {
+            auto* const queue = vrmod::GameQueue::get().queue_for(g_framework->get_d3d12_hook()->get_command_queue(), commands.draws_to_window);
+            m_bridge_guides.publish(queue, commands.cmd_list.Get(), m_quad_view_compositor.guides(), drawn->layout,
+                {m_quad_view_compositor.sheet(false), m_quad_view_compositor.sheet(true)}, drawn->views[uevr::quad_views::view_of(*drawn->eye, false)].lens[3][2]);
+        }
         // Where the count did not say which frame this is, the picture may be the last one again, and its sharp areas elsewhere: the whole eyes are always right.
         if (split && presented) { m_quad_split = {true, drawn->layout, drawn->windows}; }
         if (split) {
@@ -2378,6 +2386,7 @@ bool D3D12Component::submit_quad_split(VR* vr) {
         if (!m_openxr.copy((uint32_t)(inner ? Index::QUAD_INNER : Index::QUAD_OUTER), m_quad_view_compositor.sheet(inner), std::nullopt, std::nullopt, uevr::quad_views::Compositor::SHEET_STATE, nullptr)) { return false; }
     }
     vr->m_openxr->quad_split = m_quad_split;
+    m_quad_split_works = true;
     return true;
 }
 

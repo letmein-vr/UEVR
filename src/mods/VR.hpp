@@ -853,7 +853,7 @@ public:
 
     bool is_steady_camera_enabled() const;
 
-    int get_quad_frame_warp() const { return !m_quad_frame_warp->value() ? 0 : m_quad_warp_automatic->value() ? 3 : m_quad_both_centres->value() ? 1 : 2; }
+    int get_quad_frame_warp() const { return !m_quad_frame_warp->value() ? 0 : is_quad_split_wanted() ? 2 /* Frame generation knows this kind alone. */ : m_quad_warp_automatic->value() ? 3 : m_quad_both_centres->value() ? 1 : 2; }
 
     bool is_edge_ray_reconstruction() const {
         const int test = uevr::quad_views::g_test_edge_rr.load();

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -60,6 +61,7 @@ private:
 
     XrResult end(XrSession session, const XrFrameEndInfo* info) {
         if (info == nullptr) { return m_end.call<XrResult>(session, info); }
+        count(*info);
         if (info->layerCount != 0) {
             const auto result = m_end.call<XrResult>(session, info);
             std::scoped_lock _{m_mutex};
@@ -82,6 +84,27 @@ private:
         tell();
         lock.unlock();
         return m_end.call<XrResult>(session, info);
+    }
+    // What really reaches the headset, made pictures too: SteamVR shows one per step. The same head twice running is the same picture again.
+    void count(const XrFrameEndInfo& info) {
+        std::scoped_lock _{m_count_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        XrPosef head{};
+        for (uint32_t i = 0; i < info.layerCount; ++i) {
+            if (const auto* l = (const XrCompositionLayerProjection*)info.layers[i]; l != nullptr && l->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION && l->viewCount != 0) { head = l->views[0].pose; break; }
+        }
+        if (m_shown_time != 0 && info.displayTime > m_shown_time) {
+            const auto step = info.displayTime - m_shown_time;
+            if (step > 4'000'000) { m_step = m_step == 0 ? step : (std::min)(m_step, step); }
+            if (m_step != 0) { const auto missed = (step + m_step / 2) / m_step - 1; m_missed += (uint32_t)missed; m_rows += missed > 0; m_longest = (std::max)(m_longest, (uint32_t)missed); }
+        }
+        m_same += info.layerCount != 0 && std::memcmp(&head, &m_head, sizeof(head)) == 0;
+        m_head = head; m_shown_time = info.displayTime; ++m_shown;
+        if (m_count_begun == std::chrono::steady_clock::time_point{}) { m_count_begun = now; }
+        const auto seconds = std::chrono::duration<double>(now - m_count_begun).count();
+        if (seconds < 10) { return; }
+        spdlog::info("[Shown] {:.1f} pictures a second at a step of {:.1f} ms; steps without a new one: {} left out (in {} places, at most {} running), {} the same picture again", m_shown / seconds, m_step / 1e6, m_missed, m_rows, m_longest, m_same);
+        m_count_begun = now; m_shown = m_missed = m_rows = m_longest = m_same = 0;
     }
     void forget() { m_layers.clear(); m_views.clear(); m_quads.clear(); m_chains.clear(); m_session = XR_NULL_HANDLE; }
     // A copy of its own of everything a layer points at. Kinds that nobody sends here are left out.
@@ -127,7 +150,12 @@ private:
         spdlog::info("[EmptyFrames] {} frames came without a picture; the last picture shown again for {} (last refusal {})", m_empty, m_repeated, (int)m_refused);
     }
 
-    std::mutex m_mutex{};
+    std::mutex m_mutex{}, m_count_mutex{};
+    XrPosef m_head{};
+    XrTime m_shown_time{};
+    int64_t m_step{};
+    uint32_t m_shown{}, m_missed{}, m_rows{}, m_longest{}, m_same{};
+    std::chrono::steady_clock::time_point m_count_begun{};
     bool m_tried{};
     safetyhook::InlineHook m_end{}, m_destroy{}, m_end_session{};
     std::deque<Views> m_views{}; // Deques: the layers' addresses stay.

@@ -270,9 +270,20 @@ float4 colour(bool a, float2 uv)
 float4 WarpVertexShader(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.0, 1.0); }
 
 // Alpha: 1 a real pixel, 0 none found. The composite then shows the outer view in an inner one's gap.
-[RootSignature(WarpRS)]
-float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
+// told: for frame generation. The thing's own movement in a frame over its distance, along the new picture's right, up and ahead, and
+// its depth as the game has it, negative for what the player carries.
+float4 told_of(bool a, float2 uv, float z)
 {
+    const float3 drift = drift_at(a, texel_of(a, uv));
+    const float own_z = distance_uv(a, uv);
+    float3 way = a ? A.right * drift.x + A.up * drift.y : B.right * drift.x + B.up * drift.y;
+    way *= own_z / max(z, 0.001);
+    const float d = z >= SKY ? 0.0 : NEAR / max(z, 0.001);
+    return float4(dot(way, Target.right), dot(way, Target.up), dot(way, Target.forward), carried(own_z, drift) ? -d : d);
+}
+float4 warped(float4 position, out float4 told)
+{
+    told = 0.0;
     const float2 target = (position.xy - float2(0.0, CELL_Y)) / OUT_SIZE;
     const int2 last = int2(DEPTH_SIZE) / 2 - 1, cell = clamp(int2(target * (last + 1)), 0, last);
     const float4 sa = SeedsA.Load(int3(cell, 0)), sb = SeedsB.Load(int3(cell, 0));
@@ -311,18 +322,19 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
     [branch] if (INNER && USE_A && kind == 1 && !good_a && b.z >= HAND)
     {
         const float3 s = seen_from(A.forward, A.right, A.up, A.lens, b.place - A.place);
-        if (s.z > CLOSEST && (any(s.xy < 0.0) || any(s.xy > 1.0)) && distance_uv(true, clamp(s.xy, 0.003, 0.997)) < HAND) { return 0.0; }
+        if (s.z > CLOSEST && (any(s.xy < 0.0) || any(s.xy > 1.0)) && distance_uv(true, clamp(s.xy, 0.003, 0.997)) < HAND) { told = told_of(false, b.uv, b.z); return 0.0; }
     }
     float4 result = 0.0;
     if (kind >= 0)
     {
         uv = from_a ? a.uv : b.uv;
+        told = told_of(from_a, uv, from_a ? a.z : b.z);
         float2 before;
         [branch] if (USE_A && !from_a && good_b && !glass && (b.z < HAND || moves(false, b.uv)) && seen_before(b, before)) { uv = before; from_a = true; kind = 5; }
     }
     else
     {
-        if (INNER) { return 0.0; }
+        if (INNER) { if (sb.z != 0.0) { told = told_of(false, sb.xy, abs(sb.z)); } return 0.0; }
         // Seen by neither: what lies behind reaches in. Not hands, gun or other moving things, and not what is far beyond at some other place.
         const int2 step[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)};
         float farthest = 0.0;
@@ -352,6 +364,7 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
         const float2 finer = saturate(uv + target - (cell + 0.5) / float2(last + 1));
         if (kind == 3 && distance_uv(from_a, finer) > distance_uv(from_a, uv) * 0.9 && !at_edge(from_a, finer, 1)) { uv = finer; }
         if (kind == 4) { from_a = USE_A; }
+        else { told = told_of(from_a, uv, farthest); }
     }
     result = float4(colour(from_a, uv).rgb, 1.0);
     // 4: why, for the replay: how far the old and the new one miss, and the rules' answers.
@@ -365,6 +378,61 @@ float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0
         result.rgb = result.rgb * tint[kind] + 0.03 * (tint[kind] - 0.4) * (kind > 0 ? 1.0 : 0.0);
     }
     return result;
+}
+
+[RootSignature(WarpRS)]
+float4 WarpPixelShader(float4 position : SV_Position) : SV_Target0 { float4 told; return warped(position, told); }
+struct MadeAndTold { float4 made : SV_Target0; float4 told : SV_Target1; };
+[RootSignature(WarpRS)]
+MadeAndTold WarpToldPixelShader(float4 position : SV_Position) { MadeAndTold o; o.made = warped(position, o.told); return o; }
+
+// ---- For OFXR-Bridge's frame generation: where each place of both eyes' pictures was in the picture handed over before ----
+cbuffer Guide : register(b0, space2)
+{
+    int2 GuideTo; int2 GuideSize;        // The eye's half of the texture.
+    int2 GuideFrom; int2 GuideFromSize;  // Where the view is in what is read.
+    float4 GuideLens;                    // Of the new picture: x scale, y scale, x shift, y shift.
+    float GuideNear; float GuideMade; int2 GuideShake; // Made: read from Told, not from the drawn eye's depth.
+    float4 Past0, Past1, Past2;          // As Then0 to 2, to the picture before.
+    float4 PastWalk;                     // The player's way since, as that one sees it; w: at all.
+    float PastFrames;
+};
+Texture2D<float> GuideDepths : register(t0, space2);
+Texture2D<float4> GuideMoves : register(t1, space2);
+Texture2D<float4> Told : register(t2, space2);
+RWTexture2D<float2> GuideMotion : register(u0, space2); // To there, in texels of this.
+RWTexture2D<float> GuideDepth : register(u1, space2);
+#define GuideRS "RootConstants(num32BitConstants = 33, b0, space = 2), DescriptorTable(SRV(t0, space = 2, numDescriptors = 3), UAV(u0, space = 2, numDescriptors = 2))"
+[RootSignature(GuideRS)]
+[numthreads(8, 8, 1)]
+void GuideComputeShader(uint3 id : SV_DispatchThreadID)
+{
+    if (any(int2(id.xy) >= GuideSize)) { return; }
+    const float2 at = (float2(id.xy) + 0.5) / float2(GuideSize);
+    float3 way;
+    float d;
+    bool along;
+    [branch] if (GuideMade > 0.5)
+    {
+        const float4 told = Told.Load(int3(clamp(int2(at * float2(GuideFromSize)), 0, GuideFromSize - 1) + GuideFrom, 0));
+        way = told.xyz; d = abs(told.w); along = told.w < 0.0;
+    }
+    else
+    {
+        const float2 shake = float2(GuideDepths.Load(int3(GuideShake, 0)), GuideDepths.Load(int3(GuideShake + int2(1, 0), 0)));
+        const int3 p = int3(clamp(int2(floor(at * float2(GuideFromSize) + shake)), 0, GuideFromSize - 1) + GuideFrom, 0);
+        const float3 drift = GuideMoves.Load(p).xyz;
+        d = GuideDepths.Load(p); way = float3(drift.xy, 0.0);
+        along = drift.z > 0.5 || (drift.z > 0.1 && GuideNear < ARMS_LENGTH * d);
+    }
+    const float z = d > 0.0 ? min(GuideNear / d, SKY) : SKY;
+    const float2 ndc = at * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float3 moved = float3(way.xy * GuideLens.xy + way.z * GuideLens.zw, way.z) * PastFrames;
+    const float4 v = float4((float3(ndc, 1.0) - moved) * z, 1.0);
+    float3 q = float3(dot(Past0, v), dot(Past1, v), dot(Past2, v));
+    if (along && PastWalk.w > 0.5) { q -= PastWalk.xyz; }
+    GuideMotion[int2(id.xy) + GuideTo] = q.z > 0.5 ? clamp((q.xy / q.z * float2(0.5, -0.5) + 0.5 - at), -4.0, 4.0) * float2(GuideSize) : 0.0;
+    GuideDepth[int2(id.xy) + GuideTo] = d;
 }
 
 // ---- What DLSS is about to read: its depth and movement copied into ours, its movement put right ----

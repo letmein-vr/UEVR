@@ -96,6 +96,9 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
     HR(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&depth_upload)));
     HR(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&motion_upload)));
     HR(device->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&right_motion)));
+    ComPtr<ID3D12Resource> guide_back;
+    HR(device->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&guide_back)));
+    std::optional<DrawnFrame> past{};
     HR(device->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
     HR(device->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&times)));
     Compositor compositor;
@@ -222,8 +225,19 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
             change_state(list.Get(), tap.for_dlss(inner), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-        EXPECT(compositor.record(list.Get(), drawn, D3D12_RESOURCE_STATE_RENDER_TARGET));
+        EXPECT(compositor.record(list.Get(), drawn, D3D12_RESOURCE_STATE_RENDER_TARGET, false, false, true));
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        const auto& guides = compositor.guides();
+        EXPECT(guides.done() == !both);
+        for (const bool inner : {false, true}) {
+            if (!guides.done()) { continue; }
+            const auto resource = guides.motion(inner);
+            change_state(list.Get(), resource, WarpGuides::REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION a{guide_back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, b{resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            a.PlacedFootprint = {0, {DXGI_FORMAT_R16G16_FLOAT, target_w, eye, 1, pitch}};
+            list->CopyTextureRegion(&a, 0, inner ? guides.size(false).h : 0, 0, &b, nullptr);
+            change_state(list.Get(), resource, D3D12_RESOURCE_STATE_COPY_SOURCE, WarpGuides::REST);
+        }
         list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, times.Get(), 0);
         change_state(list.Get(), scene.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION a{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, b{scene.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -239,6 +253,36 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
         EXPECT(SUCCEEDED(device->GetDeviceRemovedReason()));
         allocator->Reset(); list->Reset(allocator.Get(), nullptr);
         before = shown;
+        // For frame generation: where every place of BOTH eyes was one frame ago, against the room itself.
+        if (uint8_t* data{}; guides.done() && !guides.first() && past && number > 1 && (jumped == 0 || number >= jumped + 2) && SUCCEEDED(guide_back->Map(0, nullptr, (void**)&data))) {
+            for (const bool inner : {false, true}) for (uint32_t e = 0; e < 2; ++e) {
+                const auto size = guides.size(inner);
+                const auto &view = drawn.views[view_of(e, inner)], &then = past->views[view_of(e, inner)];
+                const auto axes = axes_of(then.pose.rotation);
+                std::array<double, 2> sum{}, bad{}, count{};
+                for (uint32_t y = 2; y + 2 < size.h; y += timing ? 7 : 1) for (uint32_t x = 2; x + 2 < size.w; x += timing ? 7 : 1) {
+                    const double u = (x + 0.5) / size.w, v = (y + 0.5) / size.h;
+                    const auto ray = ray_of(view, u, v);
+                    Room::Thing thing{};
+                    const double far_off = room.hit(view.pose.location, ray, &thing).second;
+                    bool edge{};
+                    for (int k = 0; k < 4 && !edge; ++k) { Room::Thing other{}; const double z = room.hit(view.pose.location, ray_of(view, u + (k < 2 ? k * 4 - 2 : 0) / double(size.w), v + (k > 1 ? k * 4 - 10 : 0) / double(size.h)), &other).second; edge = other != thing || std::fabs(z - far_off) > far_off * 0.03; }
+                    if (edge) { continue; }
+                    const auto step = room.step(thing);
+                    std::array<double, 3> q{};
+                    for (int a = 0; a < 3; ++a) { for (int i = 0; i < 3; ++i) { q[a] += (view.pose.location[i] + ray[i] * far_off - step[i] - then.pose.location[i]) * axes[a][i]; } }
+                    const double wx = ((q[1] / q[0] * then.lens[0][0] + then.lens[2][0]) * 0.5 + 0.5 - u) * size.w, wy = (0.5 - (q[2] / q[0] * then.lens[1][1] + then.lens[2][1]) * 0.5 - v) * size.h;
+                    uint16_t half[2]; std::memcpy(half, data + size_t(y + (inner ? guides.size(false).h : 0)) * pitch + size_t(x + e * size.w) * 4, 4);
+                    const double off = std::hypot(DirectX::PackedVector::XMConvertHalfToFloat(half[0]) - wx, DirectX::PackedVector::XMConvertHalfToFloat(half[1]) - wy);
+                    const int own = thing != Room::STILL; sum[own] += std::min(off, 20.0); bad[own] += off > 1; ++count[own];
+                }
+                for (auto& c : count) { c = std::max(c, 1.0); }
+                const bool made = e != *drawn.eye;
+                std::printf("  %s, frame %u, movement for the bridge, %s %s view: off by %.3f texels for still things, %.3f for moving ones; by more than one: %.3f%% and %.2f%%\n", name, number, made ? "made" : "drawn", inner ? "inner" : "outer", sum[0] / count[0], sum[1] / count[1], 100 * bad[0] / count[0], 100 * bad[1] / count[1]);
+            }
+            guide_back->Unmap(0, nullptr);
+        }
+        past = drawn;
         if (uint8_t* data{}; !flips && has_past && (jumped == 0 || number >= jumped + 2) && SUCCEEDED(right_motion->Map(0, nullptr, (void**)&data))) {
             std::array<double, 2> bad{}, sum{}, count{};
             for (const auto& wanted : wanted) for (size_t i = 0; i < wanted.size(); ++i) {

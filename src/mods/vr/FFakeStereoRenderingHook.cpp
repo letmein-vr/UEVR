@@ -6370,7 +6370,8 @@ uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::q
         if (!uevr::quad_views::bridge_camera::ready() || parameters == nullptr) { return run(); }
         const auto shown = drawn ? drawn : nearest_drawn(frame);
         if (!shown || shown->eye) {
-            SPDLOG_INFO_EVERY_N_SEC(5, "[BridgeCamera] No camera for frame {}: {}", frame, shown ? "only one eye drawn" : "no quad views drawn");
+            // With one eye drawn BridgeGuides.hpp tells of both.
+            if (!shown) { SPDLOG_INFO_EVERY_N_SEC(5, "[BridgeCamera] No camera for frame {}: no quad views drawn", frame); }
             return run();
         }
         unsigned int x{}, y{};

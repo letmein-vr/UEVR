@@ -44,10 +44,13 @@ call :CompileShader quad_views_composite vs CompositeVertexShader
 call :CompileShader quad_views_composite ps CompositePixelShader
 call :CompileShader quad_views_composite ps OuterPixelShader
 call :CompileShader quad_views_composite ps InnerPixelShader
+call :CompileShader quad_views_composite ps PlainPixelShader
 call :CompileShader quad_views_warp vs SeedVertexShader
 call :CompileShader quad_views_warp ps SeedPixelShader
 call :CompileShader quad_views_warp vs WarpVertexShader
 call :CompileShader quad_views_warp ps WarpPixelShader
+call :CompileShader quad_views_warp ps WarpToldPixelShader
+call :CompileShader quad_views_warp cs GuideComputeShader
 call :CompileShader quad_views_warp cs DepthComputeShader
 call :CompileShader quad_views_warp cs MoveComputeShader
 call :CompileShader afw_edge_depth cs EdgeDepth

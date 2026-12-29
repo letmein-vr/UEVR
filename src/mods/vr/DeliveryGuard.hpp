@@ -97,7 +97,7 @@ private:
         if (s_event == nullptr || FAILED(m_fence->SetEventOnCompletion(value, s_event))) { return; }
         if (WaitForSingleObject(s_event, 100) != WAIT_OBJECT_0) { ++m_gave_up; }
         const auto us = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begun).count();
-        ++m_waited;
+        ++m_waited; m_waited_us += us;
         for (auto old = m_longest.load(); old < us && !m_longest.compare_exchange_weak(old, us);) {}
     }
     // A thread that the bridge began: the outermost module of its calls that is not Windows'.
@@ -122,8 +122,8 @@ private:
     void tell() { // Under the lock.
         const auto now = std::chrono::steady_clock::now();
         if (now < m_next_tell) { return; }
-        m_next_tell = now + std::chrono::seconds(m_told++ < 5 ? 2 : 60);
-        spdlog::info("[DeliveryGuard] {} jobs of SteamVR; put in order {}, waited for {} (longest {} us, gave up {})", m_value.load(), m_ordered.load(), m_waited.load(), m_longest.load(), m_gave_up.load());
+        m_next_tell = now + std::chrono::seconds(m_told++ < 5 ? 2 : 10);
+        spdlog::info("[DeliveryGuard] {} jobs of SteamVR; put in order {}, waited for {} ({:.1f} ms in all, longest {} us, gave up {})", m_value.load(), m_ordered.load(), m_waited.load(), m_waited_us.load() / 1000.0, m_longest.load(), m_gave_up.load());
     }
 
     std::mutex m_mutex{};
@@ -136,6 +136,7 @@ private:
     Reset m_reset{};
     uintptr_t m_steamvr{}, m_steamvr_end{};
     std::atomic<uint32_t> m_ordered{}, m_waited{}, m_longest{}, m_gave_up{};
+    std::atomic<uint64_t> m_waited_us{};
     std::chrono::steady_clock::time_point m_next_tell{};
     uint32_t m_told{};
 };

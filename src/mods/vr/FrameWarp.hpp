@@ -29,6 +29,8 @@
 #include "shaders/Compiled/quad_views_warp_SeedVertexShader.inc"
 #include "shaders/Compiled/quad_views_warp_WarpPixelShader.inc"
 #include "shaders/Compiled/quad_views_warp_WarpVertexShader.inc"
+#include "shaders/Compiled/quad_views_warp_WarpToldPixelShader.inc"
+#include "shaders/Compiled/quad_views_warp_GuideComputeShader.inc"
 
 namespace uevr::quad_views {
 inline void change_state(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
@@ -269,6 +271,113 @@ private:
     std::array<std::atomic<uint32_t>, 2> m_taken{};
 };
 
+// ---- For frame generation: how both eyes' pictures moved since the ones handed over before, one of them made by the warp ----
+// Two textures of movement and two of depth, for the outer and for the inner views, the left eye's half first. Resting in NON_PIXEL_SHADER_RESOURCE.
+class WarpGuides {
+    template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
+public:
+    static constexpr auto REST = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    bool setup(ID3D12Device* device, ID3D12Resource* depths, ID3D12Resource* moves, ID3D12Resource* told) {
+        *this = {};
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.CS = {quad_views_warp_GuideComputeShader, sizeof(quad_views_warp_GuideComputeShader)};
+        if (FAILED(device->CreateRootSignature(0, quad_views_warp_GuideComputeShader, sizeof(quad_views_warp_GuideComputeShader), IID_PPV_ARGS(&m_root)))) { return false; }
+        pso.pRootSignature = m_root.Get();
+        if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_pso)))) { return false; }
+        m_device = device; m_read = {depths, moves, told};
+        return true;
+    }
+    bool ready() const { return m_pso != nullptr; }
+    // What is read must be in state READ. `sizes`: of each view's depth.
+    bool record(ID3D12GraphicsCommandList* list, const DrawnFrame& frame, const std::array<ViewSize, 2>& sizes) {
+        m_done = false;
+        if (!ready() || !frame.eye || frame.both_centres) { m_last.reset(); return false; }
+        m_first = !m_last || frame.frame - m_last->frame > 3 || frame.frame == m_last->frame || m_last->sizes != sizes;
+        const uint32_t height = UINT(m_read[0]->GetDesc().Height);
+        if (sizes != m_sizes && !resize(sizes)) { m_last.reset(); return false; }
+        ID3D12DescriptorHeap* const heaps[]{m_heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(m_root.Get());
+        list->SetPipelineState(m_pso.Get());
+        const auto& past = m_first ? frame : m_last->drawn;
+        for (const bool inner : {false, true}) {
+            change_state(list, m_motion[inner].Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            change_state(list, m_depth[inner].Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            auto table = m_heap->GetGPUDescriptorHandleForHeapStart();
+            table.ptr += UINT64(inner ? 5 : 0) * m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            list->SetComputeRootDescriptorTable(1, table);
+            const auto size = sizes[inner];
+            const auto cell = frame.layout.rect(view_of(0, inner));
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                const auto &now = frame.views[view_of(eye, inner)], &then = past.views[view_of(eye, inner)];
+                const bool made = eye != *frame.eye;
+                const uint32_t column = eye * frame.layout.column();
+                std::array<int32_t, 33> c{int32_t(eye * size.w), 0, int32_t(size.w), int32_t(size.h), made ? 0 : int32_t(column), int32_t(cell.y), made ? int32_t(cell.w) : int32_t(size.w), made ? int32_t(cell.h) : int32_t(size.h)};
+                const std::array<float, 6> lens{float(now.lens[0][0]), float(now.lens[1][1]), float(now.lens[2][0]), float(now.lens[2][1]), float(now.lens[3][2]), made ? 1.0f : 0.0f};
+                std::memcpy(&c[8], lens.data(), sizeof(lens));
+                c[14] = int32_t(column + (inner ? 2 : 0)); c[15] = int32_t(height - 1);
+                const auto way = then_from_now(now, then);
+                std::memcpy(&c[16], way.data(), sizeof(way));
+                const auto walk = way_seen(then.body, now.body, then);
+                std::memcpy(&c[28], walk.data(), sizeof(walk));
+                c[32] = std::bit_cast<int32_t>(m_first ? 0.0f : float(frame.frame - m_last->frame));
+                list->SetComputeRoot32BitConstants(0, UINT(c.size()), c.data(), 0);
+                list->Dispatch((size.w + 7) / 8, (size.h + 7) / 8, 1);
+            }
+            change_state(list, m_motion[inner].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
+            change_state(list, m_depth[inner].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
+        }
+        m_last = Last{frame.frame, frame, sizes};
+        return m_done = true;
+    }
+    void none() { m_done = false; m_last.reset(); }
+    bool done() const { return m_done; }   // For the frame just recorded.
+    bool first() const { return m_first; } // Nothing came before it: its movement says nothing.
+    ID3D12Resource* motion(bool inner) const { return m_motion[inner].Get(); }
+    ID3D12Resource* depth(bool inner) const { return m_depth[inner].Get(); }
+    ViewSize size(bool inner) const { return m_sizes[inner]; }
+
+private:
+    struct Last { uint32_t frame{}; DrawnFrame drawn{}; std::array<ViewSize, 2> sizes{}; };
+    bool resize(const std::array<ViewSize, 2>& sizes) {
+        // The card may still be busy with the old ones: kept. It happens only when the resolution or the DLSS level changes.
+        if (m_heap != nullptr) { m_old.push_back({m_heap, m_motion[0], m_motion[1], m_depth[0], m_depth[1]}); }
+        m_sizes = {}; m_heap.Reset();
+        const D3D12_DESCRIPTOR_HEAP_DESC views{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 10, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        if (sizes[0].w < 16 || sizes[1].w < 16 || FAILED(m_device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&m_heap)))) { return false; }
+        const auto step = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto at = m_heap->GetCPUDescriptorHandleForHeapStart();
+        for (const bool inner : {false, true}) {
+            for (uint32_t i = 0; i < 3; ++i, at.ptr += step) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{i == 0 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+                srv.Texture2D.MipLevels = 1;
+                m_device->CreateShaderResourceView(m_read[i].Get(), &srv, at);
+            }
+            for (const bool depth : {false, true}) {
+                auto& out = (depth ? m_depth : m_motion)[inner];
+                out.Reset();
+                const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, sizes[inner].w * 2ull, sizes[inner].h, 1, 1, depth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16_FLOAT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+                if (FAILED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, nullptr, IID_PPV_ARGS(&out)))) { return false; }
+                m_device->CreateUnorderedAccessView(out.Get(), nullptr, nullptr, at);
+                at.ptr += step;
+            }
+        }
+        m_sizes = sizes;
+        return true;
+    }
+    ComPtr<ID3D12Device> m_device{};
+    ComPtr<ID3D12RootSignature> m_root{};
+    ComPtr<ID3D12PipelineState> m_pso{};
+    ComPtr<ID3D12DescriptorHeap> m_heap{};
+    std::array<ComPtr<ID3D12Resource>, 3> m_read{};
+    std::array<ComPtr<ID3D12Resource>, 2> m_motion{}, m_depth{};
+    std::vector<std::array<ComPtr<ID3D12DeviceChild>, 5>> m_old{};
+    std::array<ViewSize, 2> m_sizes{};
+    std::optional<Last> m_last{};
+    bool m_done{}, m_first{};
+};
+
 // ---- The warp ----
 class FrameWarp {
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -286,7 +395,7 @@ public:
             const bool target = (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
             return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, target ? &clear : nullptr, IID_PPV_ARGS(&out)));
         };
-        const D3D12_DESCRIPTOR_HEAP_DESC srvs{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE}, rtvs{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3}, dsvs{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+        const D3D12_DESCRIPTOR_HEAP_DESC srvs{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE}, rtvs{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4}, dsvs{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
         if (!DepthTap::get().setup(device, eye_w, eye_h) ||
             !texture(eye_w * 2, eye_h + 1, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, READ, m_depths) ||
             !texture(eye_w * 2, eye_h + 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, READ, m_moves) ||
@@ -294,6 +403,7 @@ public:
             !texture(eye_w / 2, eye_h / 2, SEED_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, m_seeds[1]) ||
             !texture(eye_w / 2, eye_h / 2, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, m_nearest) ||
             !texture(eye_w, eye_h, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, m_made) ||
+            !texture(eye_w, eye_h, TOLD_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, m_told) ||
             FAILED(device->CreateDescriptorHeap(&srvs, IID_PPV_ARGS(&m_srv))) || FAILED(device->CreateDescriptorHeap(&rtvs, IID_PPV_ARGS(&m_rtv))) || FAILED(device->CreateDescriptorHeap(&dsvs, IID_PPV_ARGS(&m_dsv))) ||
             FAILED(device->CreateRootSignature(0, quad_views_warp_WarpPixelShader, sizeof(quad_views_warp_WarpPixelShader), IID_PPV_ARGS(&m_root)))) { *this = {}; return false; }
 
@@ -310,6 +420,12 @@ public:
         pso.RTVFormats[0] = format;
         pso.SampleDesc.Count = 1;
         bool made = SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_warp)));
+        pso.PS = {quad_views_warp_WarpToldPixelShader, sizeof(quad_views_warp_WarpToldPixelShader)};
+        pso.NumRenderTargets = 2;
+        pso.RTVFormats[1] = TOLD_FORMAT;
+        if (FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_warp_told)))) { m_warp_told.Reset(); }
+        pso.NumRenderTargets = 1;
+        pso.RTVFormats[1] = DXGI_FORMAT_UNKNOWN;
         pso.VS = {quad_views_warp_SeedVertexShader, sizeof(quad_views_warp_SeedVertexShader)};
         pso.PS = {quad_views_warp_SeedPixelShader, sizeof(quad_views_warp_SeedPixelShader)};
         pso.RTVFormats[0] = SEED_FORMAT;
@@ -330,13 +446,15 @@ public:
             at.ptr += size_t(i) * m_step;
             device->CreateShaderResourceView(read[i].first, &srv, at);
         }
-        const std::array<std::pair<ID3D12Resource*, DXGI_FORMAT>, 3> drawn{{{m_seeds[0].Get(), SEED_FORMAT}, {m_seeds[1].Get(), SEED_FORMAT}, {m_made.Get(), format}}};
+        const std::array<std::pair<ID3D12Resource*, DXGI_FORMAT>, 4> drawn{{{m_seeds[0].Get(), SEED_FORMAT}, {m_seeds[1].Get(), SEED_FORMAT}, {m_made.Get(), format}, {m_told.Get(), TOLD_FORMAT}}};
         for (uint32_t i = 0; i < drawn.size(); ++i) {
             const D3D12_RENDER_TARGET_VIEW_DESC rtv{drawn[i].second, D3D12_RTV_DIMENSION_TEXTURE2D};
             device->CreateRenderTargetView(drawn[i].first, &rtv, target(i));
         }
         device->CreateDepthStencilView(m_nearest.Get(), nullptr, m_dsv->GetCPUDescriptorHandleForHeapStart());
         m_grid = grid;
+        // Without it there is a warp, but no frame generation with it.
+        if (m_warp_told != nullptr && !m_guides.setup(device, m_depths.Get(), m_moves.Get(), m_told.Get())) { m_warp_told.Reset(); }
         m_ready = true;
         return true;
     }
@@ -345,8 +463,13 @@ public:
     int tint{}; // 1: where each pixel came from. 2: what moves by itself, green in the new picture and blue in the old one.
 
     // `frame.eye` was drawn; the grid already holds it and is in state READ. True: `made` now holds the other eye.
-    bool record(ID3D12GraphicsCommandList* list, const DrawnFrame& frame) {
+    // guides: also how both eyes' pictures moved, for frame generation.
+    const WarpGuides& guides() const { return m_guides; }
+    void no_guides() { m_guides.none(); }
+    bool record(ID3D12GraphicsCommandList* list, const DrawnFrame& frame, bool guides = false) {
         auto& tap = DepthTap::get();
+        guides = guides && m_warp_told != nullptr && !frame.both_centres;
+        if (!guides) { m_guides.none(); }
         if (!m_ready || !frame.eye || tap.fresh() == nullptr || tap.taken() == 0) { return false; }
         const uint32_t fresh = *frame.eye & 1, held = fresh ^ 1;
         const auto& layout = frame.layout;
@@ -375,6 +498,7 @@ public:
         list->SetGraphicsRootDescriptorTable(2, table);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         change_state(list, m_made.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (guides) { change_state(list, m_told.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET); }
         for (const bool inner : {false, true}) {
             if (inner && frame.both_centres) { break; }
             const auto cell = layout.rect(view_of(0, inner));
@@ -413,19 +537,20 @@ public:
             const D3D12_VIEWPORT whole{0, float(cell.y), float(cell.w), float(cell.h), 0, 1};
             const D3D12_RECT whole_rect{0, cell.y, LONG(cell.w), LONG(cell.y + cell.h)};
             const auto out = target(2);
-            list->SetPipelineState(m_warp.Get());
-            list->OMSetRenderTargets(1, &out, FALSE, nullptr);
+            list->SetPipelineState(guides ? m_warp_told.Get() : m_warp.Get());
+            list->OMSetRenderTargets(guides ? 2 : 1, &out, TRUE, nullptr);
             list->RSSetViewports(1, &whole);
             list->RSSetScissorRects(1, &whole_rect);
             list->DrawInstanced(3, 1, 0, 0);
         }
         change_state(list, m_made.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
+        if (guides) { change_state(list, m_told.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ); m_guides.record(list, frame, now.depth); }
         WarpRecorder::get().frame(list, m_grid.Get(), m_depths.Get(), m_moves.Get(), m_made.Get(), frame, now.depth);
         return true;
     }
 
 private:
-    static constexpr DXGI_FORMAT SEED_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    static constexpr DXGI_FORMAT SEED_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT, TOLD_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
     struct Eye { uint32_t frame{}, column{}; std::array<WarpView, 2> views{}; std::array<ViewSize, 2> depth{}; bool known{}, inner_depth{}; };
     D3D12_CPU_DESCRIPTOR_HANDLE target(uint32_t i) const { auto at = m_rtv->GetCPUDescriptorHandleForHeapStart(); at.ptr += size_t(i) * m_rtv_step; return at; }
     static void camera(float* out, const WarpView& view, const WarpView& from) {
@@ -437,9 +562,10 @@ private:
         out[16] = float(view.lens[0][0]); out[17] = float(view.lens[1][1]); out[18] = float(view.lens[2][0]); out[19] = float(view.lens[2][1]);
     }
     ComPtr<ID3D12RootSignature> m_root{};
-    ComPtr<ID3D12PipelineState> m_mesh{}, m_warp{};
+    ComPtr<ID3D12PipelineState> m_mesh{}, m_warp{}, m_warp_told{};
     ComPtr<ID3D12DescriptorHeap> m_srv{}, m_rtv{}, m_dsv{};
-    ComPtr<ID3D12Resource> m_grid{}, m_depths{}, m_moves{}, m_nearest{}, m_made{};
+    ComPtr<ID3D12Resource> m_grid{}, m_depths{}, m_moves{}, m_nearest{}, m_made{}, m_told{};
+    WarpGuides m_guides{};
     std::array<ComPtr<ID3D12Resource>, 2> m_seeds{};
     std::array<Eye, 2> m_eyes{};
     uint32_t m_step{}, m_rtv_step{};

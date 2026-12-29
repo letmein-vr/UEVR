@@ -72,6 +72,7 @@ float InnerWeight(float2 at, float4 window)
 float4 OuterPixelShader(float4 position : SV_Position) : SV_Target0
 {
     const uint eye = position.x >= Outer.x ? 1 : 0;
+    [branch] if (eye + 1 == uint(abs(MadeEye))) { return float4(Made.Load(int3(int2(position.xy) - int2(eye * Outer.x, 0), 0)).rgb, 1.0); }
     return float4(Grid.Load(int3(int2(position.xy) + int2(eye * (Cell.x - Outer.x), 0), 0)).rgb, 1.0);
 }
 
@@ -81,11 +82,15 @@ float4 InnerPixelShader(float4 position : SV_Position) : SV_Target0
 {
     const uint eye = position.x >= Window[0].z ? 1 : 0;
     const float2 at = position.xy - float2(eye * Window[0].z, 0.0);
+    [branch] if (float(eye) + 1.0 == MadeEye) // Its alpha is nought where nothing was to be had: the outer view shows there.
+    {
+        const float4 made = Made.Load(int3(int2(at) + int2(0, Cell.y), 0));
+        return float4(made.rgb, InnerWeight(at, Window[eye]) * made.a);
+    }
     return float4(Grid.Load(int3(int2(at) + int2(eye * Cell.x, Cell.y), 0)).rgb, InnerWeight(at, Window[eye]));
 }
 
-[RootSignature(CompositeRS)]
-float4 CompositePixelShader(float4 position : SV_Position) : SV_Target0
+float4 Whole(float4 position, uniform bool plain)
 {
     if (position.y < 1.0 && position.x < 4.0) { return float4(Mark(uint(position.x)), 1.0); }
 
@@ -112,11 +117,18 @@ float4 CompositePixelShader(float4 position : SV_Position) : SV_Target0
         }
         [branch] if (weight >= 1.0) { return inner; }
         Made.GetDimensions(size.x, size.y);
-        return float4(lerp(Enlarged(Made, p * Outer / Eye, 0.5, Outer - 0.5, size), inner, weight).rgb, 1.0);
+        const float4 outer_made = plain ? Made.SampleLevel(Linear, clamp(p * Outer / Eye, 0.5, Outer - 0.5) / size, 0.0) : Enlarged(Made, p * Outer / Eye, 0.5, Outer - 0.5, size);
+        return float4(lerp(outer_made, inner, weight).rgb, 1.0);
     }
     [branch] if (weight > 0.0) { inner = Grid.Load(int3(int2(from_start) + int2(eye * Cell.x, Cell.y), 0)); }
     [branch] if (weight >= 1.0) { return inner; }
     // Half a texel inside the view, so the filter never reads its neighbour in the grid.
     const float2 corner = float2(eye * Cell.x, 0.0);
-    return lerp(Enlarged(Grid, p * Outer / Eye + corner, corner + 0.5, corner + Outer - 0.5, size), inner, weight);
+    const float2 there = p * Outer / Eye + corner;
+    return lerp(plain ? Grid.SampleLevel(Linear, clamp(there, corner + 0.5, corner + Outer - 0.5) / size, 0.0) : Enlarged(Grid, there, corner + 0.5, corner + Outer - 0.5, size), inner, weight);
 }
+[RootSignature(CompositeRS)]
+float4 CompositePixelShader(float4 position : SV_Position) : SV_Target0 { return Whole(position, false); }
+// Only the window on the desktop shows it: one sample instead of thirteen.
+[RootSignature(CompositeRS)]
+float4 PlainPixelShader(float4 position : SV_Position) : SV_Target0 { return Whole(position, true); }

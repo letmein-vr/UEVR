@@ -31,6 +31,8 @@
 #include "PDAFWPlugin.h"
 #include "NativeOpenXRArrayPolicy.hpp"
 #include "QuadViewCompositor.hpp"
+#include "BridgeGuides.hpp"
+#include "GameQueue.hpp"
 #include "AFWEdgeDepth.hpp"
 #include "AFWObjectMotion.hpp"
 #include "AFWRecorder.hpp"
@@ -306,6 +308,8 @@ private:
     uevr::quad_views::Compositor m_quad_view_compositor{};
     uevr::quad_views::PresentOrder m_quad_view_order{};
     uevr::quad_views::Split m_quad_split{}; // This present's, if its two pictures were drawn.
+    bool m_quad_split_works{}; // The last one was handed over.
+    uevr::quad_views::BridgeGuides m_bridge_guides{};
     bool submit_quad_split(VR* vr);
     std::array<d3d12::CommandContext, 3> m_quad_view_commands{};
     d3d12::CommandContext m_shf_mono_scene_commands{};

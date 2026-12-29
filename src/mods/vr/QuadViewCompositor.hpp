@@ -15,6 +15,7 @@
 #include "shaders/Compiled/quad_views_composite_CompositePixelShader.inc"
 #include "shaders/Compiled/quad_views_composite_OuterPixelShader.inc"
 #include "shaders/Compiled/quad_views_composite_InnerPixelShader.inc"
+#include "shaders/Compiled/quad_views_composite_PlainPixelShader.inc"
 
 namespace uevr::quad_views {
 class Compositor {
@@ -59,6 +60,8 @@ public:
         const bool outer = SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_sheet_pso[0])));
         pso.PS = {quad_views_composite_InnerPixelShader, sizeof(quad_views_composite_InnerPixelShader)};
         if (!outer || FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_sheet_pso[1])))) { m_sheet_pso = {}; }
+        pso.PS = {quad_views_composite_PlainPixelShader, sizeof(quad_views_composite_PlainPixelShader)};
+        if (FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_plain)))) { m_plain.Reset(); }
         m_format = format;
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{format, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
@@ -109,7 +112,10 @@ public:
     // `state` is the state the scene is in, and is left in. Changes the list's pipeline, heaps and targets.
     bool record(ID3D12GraphicsCommandList* list, const Layout& layout, const std::array<Rect, 2>& windows, D3D12_RESOURCE_STATES state) { return record(list, DrawnFrame{0, layout, windows}, state); }
     // sheets: draw those too. A picture that was composited before changes neither them nor the scene.
-    bool record(ID3D12GraphicsCommandList* list, const DrawnFrame& frame, D3D12_RESOURCE_STATES state, bool sheets = false) {
+    // plain: nobody but the desktop sees the whole eyes. guides: for frame generation with one eye made, see `guides`.
+    const WarpGuides& guides() const { return m_warp.guides(); }
+    bool record(ID3D12GraphicsCommandList* list, const DrawnFrame& frame, D3D12_RESOURCE_STATES state, bool sheets = false, bool plain = false, bool guides = false) {
+        if (!only_one_made(frame) || !guides) { m_warp.no_guides(); }
         const auto& layout = frame.layout;
         const auto& windows = frame.windows;
         const auto& only_eye = frame.eye;
@@ -136,14 +142,14 @@ public:
         if (frame.both_centres) { const D3D12_BOX inner{0, layout.outer_h, 0, layout.target_w(), layout.target_h(), 1}; list->CopyTextureRegion(&to, 0, layout.outer_h, 0, &from, &inner); }
         transition(list, m_scene.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(list, m_grid.Get(), D3D12_RESOURCE_STATE_COPY_DEST, READ);
-        if (only_eye && m_warp.record(list, frame)) { constants[15] = float((*only_eye ^ 1) + 1) * (frame.both_centres ? -1.0f : 1.0f); }
+        if (only_eye && m_warp.record(list, frame, guides)) { constants[15] = float((*only_eye ^ 1) + 1) * (frame.both_centres ? -1.0f : 1.0f); }
         const D3D12_VIEWPORT viewport{0, 0, float(m_desc.Width), float(m_desc.Height), 0, 1};
         const D3D12_RECT scissor{0, 0, LONG(m_desc.Width), LONG(m_desc.Height)};
         const auto rtv = m_rtv->GetCPUDescriptorHandleForHeapStart();
         ID3D12DescriptorHeap* const heaps[]{m_srv.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootSignature(m_root.Get());
-        list->SetPipelineState(m_pso.Get());
+        list->SetPipelineState(plain && m_plain != nullptr ? m_plain.Get() : m_pso.Get());
         list->SetGraphicsRoot32BitConstants(0, UINT(constants.size()), constants.data(), 0);
         list->SetGraphicsRootDescriptorTable(1, m_srv->GetGPUDescriptorHandleForHeapStart());
         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -152,7 +158,7 @@ public:
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
         for (const bool inner : {false, true}) {
-            if (!sheets || only_eye || !sheets_fit(layout)) { break; }
+            if (!sheets || !sheets_fit(layout)) { break; }
             const uint32_t w = (inner ? layout.view_w : layout.outer_w) * 2, h = inner ? layout.view_h : layout.outer_h;
             const D3D12_VIEWPORT whole{0, 0, float(w), float(h), 0, 1};
             const D3D12_RECT all{0, 0, LONG(w), LONG(h)};
@@ -170,6 +176,7 @@ public:
         return true;
     }
 private:
+    static bool only_one_made(const DrawnFrame& frame) { return frame.eye && !frame.both_centres; }
     static void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
         if (before == after) { return; }
         D3D12_RESOURCE_BARRIER barrier{};
@@ -184,7 +191,7 @@ private:
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     ComPtr<ID3D12Resource> m_scene{}, m_grid{};
     ComPtr<ID3D12RootSignature> m_root{};
-    ComPtr<ID3D12PipelineState> m_pso{};
+    ComPtr<ID3D12PipelineState> m_pso{}, m_plain{};
     ComPtr<ID3D12DescriptorHeap> m_srv{}, m_rtv{};
     D3D12_RESOURCE_DESC m_desc{};
     std::array<ComPtr<ID3D12Resource>, 2> m_sheets{};
