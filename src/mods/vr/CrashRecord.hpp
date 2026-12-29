@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <string>
 
 namespace uevr::crash_record {
@@ -31,11 +32,13 @@ inline void write_once(IDXGISwapChain* swapchain) {
     D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 steps{};
     const auto steps_result = data->GetAutoBreadcrumbsOutput1(&steps);
     spdlog::error("[CrashRecord] Steps: {:x}", uint32_t(steps_result));
+    std::map<ID3D12CommandQueue*, uint32_t> shown{};
     uint32_t written = 0, seen = 0;
     for (auto* node = SUCCEEDED(steps_result) ? steps.pHeadAutoBreadcrumbNode : nullptr; node != nullptr && seen < 4000; node = node->pNext, ++seen) {
         const UINT done = node->pLastBreadcrumbValue != nullptr ? *node->pLastBreadcrumbValue : 0, count = node->BreadcrumbCount;
-        if (done >= count || count == 0 || written >= 60) { continue; }
+        if (done >= count || count == 0) { continue; }
         ++written;
+        if (auto& same = shown[node->pCommandQueue]; done == 0 && ++same > 5) { continue; } // One busy queue must not hide the others.
         std::string ops{};
         for (UINT i = done > 12 ? done - 12 : 0; node->pCommandHistory != nullptr && i < (std::min)(count, done + 6); ++i) {
             ops += (i == done ? " >>" : " ") + std::to_string(int(node->pCommandHistory[i]));
@@ -51,6 +54,7 @@ inline void write_once(IDXGISwapChain* swapchain) {
             }
         }
     }
+    for (const auto& [queue, n] : shown) { spdlog::error("[CrashRecord] Queue {:x}: {} lists never started", uintptr_t(queue), n); }
     spdlog::error("[CrashRecord] {} lists seen, {} of them not finished", seen, written);
 
     D3D12_DRED_PAGE_FAULT_OUTPUT1 fault{};
