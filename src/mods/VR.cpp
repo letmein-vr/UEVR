@@ -1,6 +1,7 @@
 #define NOMINMAX
 
 #include "vr/BridgeCamera.hpp"
+#include "vr/EmptyFrameGuard.hpp"
 #include "vr/QuadViewGaze.hpp"
 #include "vr/NativeOpenXRArrayPolicy.hpp"
 #include "vr/ControllerTouchBindings.hpp"
@@ -3737,6 +3738,8 @@ std::optional<std::string> VR::initialize_openxr() {
 
         return std::nullopt;
     }
+
+    uevr::empty_frames::Guard::get().install(m_openxr->instance);
 
     // Step 4: Create a space
     spdlog::info("[VR] Creating OpenXR space");

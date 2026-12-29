@@ -27,7 +27,7 @@ public:
     void before_execute(ID3D12CommandQueue* queue) {
         const auto value = m_value.load(std::memory_order_acquire);
         if (value == 0 || queue == m_delivery.load(std::memory_order_acquire) || !bridge_thread()) { return; }
-        if (m_fence->GetCompletedValue() >= value) { return; }
+        if (m_fence->GetCompletedValue() >= value || (part() & 1) == 0) { return; }
         queue->Wait(m_fence.Get(), value); // Signalled before it was published, so nothing can wait for ever.
         ++m_ordered;
     }
@@ -44,6 +44,10 @@ public:
 private:
     using Reset = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandAllocator*);
     static constexpr size_t RESET = 8;
+    static int part() { // Test runs: 1 = only the order on the card, 2 = only the wait, 0 = neither.
+        static const int s_part = [] { wchar_t t[8]{}; return GetEnvironmentVariableW(L"UEVR_TEST_GUARD", t, 8) != 0 ? _wtoi(t) : 3; }();
+        return s_part;
+    }
 
     // Asked once per queue: without the bridge none is ever found, and every submission of the game comes by here.
     bool is_delivery(ID3D12CommandQueue* queue) {
@@ -87,7 +91,7 @@ private:
     }
     void wait_for_card() {
         const auto value = m_value.load(std::memory_order_acquire);
-        if (value == 0 || m_fence->GetCompletedValue() >= value) { return; }
+        if (value == 0 || m_fence->GetCompletedValue() >= value || (part() & 2) == 0) { return; }
         static thread_local const HANDLE s_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         const auto begun = std::chrono::steady_clock::now();
         if (s_event == nullptr || FAILED(m_fence->SetEventOnCompletion(value, s_event))) { return; }
