@@ -6370,9 +6370,6 @@ uint32_t run_dlss(ID3D12GraphicsCommandList* list, const void* instance, uevr::q
         }
         unsigned int x{}, y{};
         parameters->Get("DLSS.Input.Depth.Subrect.Base.X", &x); parameters->Get("DLSS.Input.Depth.Subrect.Base.Y", &y);
-        // Only the surroundings, which cover the whole eye. With the sharp centre's camera as well the bridge lays that over them
-        // (its "inset"), and the card is reset soon after it starts. Whether that is the reason is not known yet.
-        if (y != 0) { return run(); }
         const auto view = uevr::quad_views::view_of(x != 0 ? 1 : 0, y != 0);
         auto call = run;
         return uevr::quad_views::bridge_camera::with_camera(shown->views[view], view, frame, list, [](void* data) -> uint32_t { return (*static_cast<decltype(call)*>(data))(); }, &call);
