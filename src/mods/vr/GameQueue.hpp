@@ -9,6 +9,7 @@
 #include <d3d12.h>
 #include <spdlog/spdlog.h>
 
+#include "DeliveryGuard.hpp"
 #include "d3d12/ComPtr.hpp"
 
 // Finds the queue the game draws on, and keeps it from drawing the next frame over the image UEVR is still copying.
@@ -134,7 +135,10 @@ private:
         if (!s_in_present && count != 0 && lists != nullptr && lists[0] != nullptr && lists[0]->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             self.note(queue, count);
         }
+        auto& guard = uevr::delivery_guard::Guard::get();
+        guard.before_execute(queue);
         self.m_original(queue, count, lists);
+        guard.after_execute(queue);
     }
 
     void note(ID3D12CommandQueue* queue, UINT count) {

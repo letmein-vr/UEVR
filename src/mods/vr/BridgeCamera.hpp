@@ -79,16 +79,6 @@ inline void install() {
     if (g_set == nullptr || g_run == nullptr) { return; }
     g_constants = safetyhook::create_inline(g_set, (void*)&on_constants);
     g_evaluate = safetyhook::create_inline(g_run, (void*)&on_evaluate);
-    if (ready()) {
-        // DLSS-G resets the card after a few pictures with quad views, with the compute queue's work left undone (cause not proven).
-        // So with the bridge that queue gets only what the game itself gives it, and each view runs its own materials.
-        g_test_side_reflections.store(false);
-        g_test_merge_materials.store(false);
-        // Experiment: nothing the views share stays on. Without a reset one of these is at fault, with one none of them is.
-        for (auto* const shared : {&g_test_share_light, &g_test_merge_culling, &g_test_share_fog_light, &g_test_share_casters, &g_test_share_sun, &g_test_seen_materials,
-                 &g_test_inner_skip, &g_test_join_eyes, &g_test_one_depth_list, &g_test_spread_sky, &g_test_hair_once, &g_test_lens_mask}) { shared->store(false); }
-        SPDLOG_INFO("[BridgeCamera] Experiment: everything the views share is off");
-    }
     SPDLOG_INFO("[BridgeCamera] OFXR-Bridge is on: the cameras of the four views {}", ready() ? "will be passed on" : "cannot be passed on");
 }
 

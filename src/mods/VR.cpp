@@ -80,7 +80,6 @@
 #include "../../lua-api/lib/include/ScriptLines.hpp"
 #include "vr/StallWatch.hpp"
 #include "vr/GameQueue.hpp"
-#include "vr/QueueWatch.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -9368,7 +9367,6 @@ void VR::on_present() {
     const bool hold_game_queue = g_framework->is_dx12();
     if (hold_game_queue) {
         vrmod::GameQueue::get().install(g_framework->get_d3d12_hook()->get_command_queue());
-        if (uevr::quad_views::bridge_camera::ready()) { uevr::quad_views::QueueWatch::get().install(g_framework->get_d3d12_hook()->get_command_queue()); }
         vrmod::GameQueue::get().begin_present(!m_desktop_fix->value() && uevr::quad_views::g_test_games_queue.load(std::memory_order_relaxed) != 0);
     }
     utility::ScopeGuard game_queue_guard{[&]() {
