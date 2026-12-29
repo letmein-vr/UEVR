@@ -13,6 +13,8 @@
 
 #include "shaders/Compiled/quad_views_composite_CompositeVertexShader.inc"
 #include "shaders/Compiled/quad_views_composite_CompositePixelShader.inc"
+#include "shaders/Compiled/quad_views_composite_OuterPixelShader.inc"
+#include "shaders/Compiled/quad_views_composite_InnerPixelShader.inc"
 
 namespace uevr::quad_views {
 class Compositor {
@@ -30,7 +32,7 @@ public:
         grid_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
         const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
         const D3D12_DESCRIPTOR_HEAP_DESC srv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-        const D3D12_DESCRIPTOR_HEAP_DESC rtv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+        const D3D12_DESCRIPTOR_HEAP_DESC rtv_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
         if (FAILED(device->CreateRootSignature(0, quad_views_composite_CompositePixelShader, sizeof(quad_views_composite_CompositePixelShader), IID_PPV_ARGS(&m_root))) ||
             FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &grid_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_grid))) ||
             FAILED(device->CreateDescriptorHeap(&srv_heap, IID_PPV_ARGS(&m_srv))) || FAILED(device->CreateDescriptorHeap(&rtv_heap, IID_PPV_ARGS(&m_rtv)))) {
@@ -53,6 +55,11 @@ public:
             reset();
             return false;
         }
+        pso.PS = {quad_views_composite_OuterPixelShader, sizeof(quad_views_composite_OuterPixelShader)};
+        const bool outer = SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_sheet_pso[0])));
+        pso.PS = {quad_views_composite_InnerPixelShader, sizeof(quad_views_composite_InnerPixelShader)};
+        if (!outer || FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_sheet_pso[1])))) { m_sheet_pso = {}; }
+        m_format = format;
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{format, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
         srv.Texture2D.MipLevels = 1;
@@ -73,11 +80,36 @@ public:
     bool ready_for(ID3D12Resource* scene) const { return m_scene != nullptr && m_scene.Get() == scene; }
 
     bool can_warp() const { return m_can_warp; }
+
+    // The outer views and the inner views as two pictures of their own, besides the whole eyes: see Split. They rest in SHEET_STATE.
+    static constexpr auto SHEET_STATE = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource* sheet(bool inner) const { return m_sheets[inner].Get(); }
+    bool sheets_fit(const Layout& l) const { return m_sheets[0] != nullptr && m_sheets[1] != nullptr && m_sheet_layout.outer_w == l.outer_w && m_sheet_layout.outer_h == l.outer_h && m_sheet_layout.view_w == l.view_w && m_sheet_layout.view_h == l.view_h; }
+    // Only once the GPU is done with the old ones.
+    bool setup_sheets(ID3D12Device* device, const Layout& layout) {
+        m_sheets = {};
+        if (m_scene == nullptr || m_sheet_pso[1] == nullptr || !can_split(layout)) { return false; }
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RENDER_TARGET_VIEW_DESC rtv{m_format, D3D12_RTV_DIMENSION_TEXTURE2D};
+        for (const bool inner : {false, true}) {
+            auto desc = m_desc;
+            desc.Alignment = 0;
+            desc.Width = (inner ? layout.view_w : layout.outer_w) * 2ull;
+            desc.Height = inner ? layout.view_h : layout.outer_h;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, SHEET_STATE, nullptr, IID_PPV_ARGS(&m_sheets[inner])))) { m_sheets = {}; return false; }
+            device->CreateRenderTargetView(m_sheets[inner].Get(), &rtv, sheet_rtv(device, inner));
+        }
+        m_sheet_rtv = {sheet_rtv(device, false), sheet_rtv(device, true)};
+        m_sheet_layout = layout;
+        return true;
+    }
     void set_tint(int kind) { m_warp.tint = kind; }
 
     // `state` is the state the scene is in, and is left in. Changes the list's pipeline, heaps and targets.
     bool record(ID3D12GraphicsCommandList* list, const Layout& layout, const std::array<Rect, 2>& windows, D3D12_RESOURCE_STATES state) { return record(list, DrawnFrame{0, layout, windows}, state); }
-    bool record(ID3D12GraphicsCommandList* list, const DrawnFrame& frame, D3D12_RESOURCE_STATES state) {
+    // sheets: draw those too. A picture that was composited before changes neither them nor the scene.
+    bool record(ID3D12GraphicsCommandList* list, const DrawnFrame& frame, D3D12_RESOURCE_STATES state, bool sheets = false) {
         const auto& layout = frame.layout;
         const auto& windows = frame.windows;
         const auto& only_eye = frame.eye;
@@ -119,6 +151,19 @@ public:
         list->RSSetScissorRects(1, &scissor);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
+        for (const bool inner : {false, true}) {
+            if (!sheets || only_eye || !sheets_fit(layout)) { break; }
+            const uint32_t w = (inner ? layout.view_w : layout.outer_w) * 2, h = inner ? layout.view_h : layout.outer_h;
+            const D3D12_VIEWPORT whole{0, 0, float(w), float(h), 0, 1};
+            const D3D12_RECT all{0, 0, LONG(w), LONG(h)};
+            transition(list, m_sheets[inner].Get(), SHEET_STATE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            list->SetPipelineState(m_sheet_pso[inner].Get());
+            list->OMSetRenderTargets(1, &m_sheet_rtv[inner], FALSE, nullptr);
+            list->RSSetViewports(1, &whole);
+            list->RSSetScissorRects(1, &all);
+            list->DrawInstanced(3, 1, 0, 0);
+            transition(list, m_sheets[inner].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, SHEET_STATE);
+        }
 
         transition(list, m_scene.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, state);
         transition(list, m_grid.Get(), READ, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -131,12 +176,22 @@ private:
         barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
         list->ResourceBarrier(1, &barrier);
     }
+    D3D12_CPU_DESCRIPTOR_HANDLE sheet_rtv(ID3D12Device* device, bool inner) const {
+        auto at = m_rtv->GetCPUDescriptorHandleForHeapStart();
+        at.ptr += SIZE_T(device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) * (inner ? 2 : 1);
+        return at;
+    }
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     ComPtr<ID3D12Resource> m_scene{}, m_grid{};
     ComPtr<ID3D12RootSignature> m_root{};
     ComPtr<ID3D12PipelineState> m_pso{};
     ComPtr<ID3D12DescriptorHeap> m_srv{}, m_rtv{};
     D3D12_RESOURCE_DESC m_desc{};
+    std::array<ComPtr<ID3D12Resource>, 2> m_sheets{};
+    std::array<ComPtr<ID3D12PipelineState>, 2> m_sheet_pso{};
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> m_sheet_rtv{};
+    Layout m_sheet_layout{};
+    DXGI_FORMAT m_format{};
     FrameWarp m_warp{};
     bool m_can_warp{};
 };

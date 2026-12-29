@@ -477,6 +477,8 @@ uintptr_t hookVtable(void* target, int index, void* detours) {
     return origFunc;
 }
 
+bool VR::is_quad_split_wanted() const { return m_quad_split->value() && uevr::quad_views::bridge_camera::ready(); }
+
 std::shared_ptr<VR>& VR::get() {
     //static std::shared_ptr<VR> instance = std::make_shared<VR>();
     return g_framework->vr();
@@ -9945,6 +9947,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_quad_outer_level->draw("Quad Views: DLSS / FSR Outside the Sharp Area");
                 m_quad_edge_rr->draw("Quad Views: Ray Reconstruction Outside the Sharp Area");
                 ImGui::TextWrapped("The sharp area keeps the level set in the game, DLAA or native FSR for example. If the game's level is lower than this one, everything uses the game's. Ray Reconstruction is DLSS only.");
+                m_quad_split->draw("Quad Views: Frame Generation at Drawn Size (OFXR-Bridge)");
                 m_quad_fast_dlss->draw("Quad Views: Faster DLSS Outside the Sharp Area");
                 m_quad_fast_dlss_all->draw("Quad Views: Faster DLSS Everywhere");
                 ImGui::TextWrapped("Uses NVIDIA's older and faster DLSS model. Everywhere is faster still, but the sharp area gets a little softer.");

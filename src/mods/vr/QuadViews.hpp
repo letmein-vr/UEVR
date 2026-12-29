@@ -145,6 +145,20 @@ inline float inner_weight(Point p, const Rect& window, uint32_t eye_w, uint32_t 
     return weight;
 }
 
+// ---- A part of the eye as a picture of its own ----
+// whole: left, right, up, down as tangents, of the part of the picture within `bounds` (left, right, top, bottom, 0..1).
+// Returns the same four of `part`, in pixels of the whole eye.
+inline std::array<double, 4> part_tangents(const std::array<double, 4>& whole, const std::array<double, 4>& bounds, const Rect& part, uint32_t eye_w, uint32_t eye_h) {
+    const auto at = [](double from, double to, double low, double high, double p) { return from + (to - from) * (p - low) / (high - low); };
+    const double x0 = double(part.x) / eye_w, x1 = double(part.x + int64_t(part.w)) / eye_w, y0 = double(part.y) / eye_h, y1 = double(part.y + int64_t(part.h)) / eye_h;
+    return {at(whole[0], whole[1], bounds[0], bounds[1], x0), at(whole[0], whole[1], bounds[0], bounds[1], x1),
+        at(whole[2], whole[3], bounds[2], bounds[3], y0), at(whole[2], whole[3], bounds[2], bounds[3], y1)};
+}
+// Outer views and inner views handed to the headset as two pictures, for OFXR-Bridge: it makes frames of what was drawn, not of the enlarged whole.
+struct Split { bool active{}; Layout layout{}; std::array<Rect, 2> windows{}; };
+// It finds the movement belonging to a picture by its size alone, so the two must differ.
+constexpr bool can_split(const Layout& l) { return l.eye_w > 0 && l.eye_h > 0 && l.outer_w > 0 && l.view_w > 0 && (l.outer_w != l.view_w || l.outer_h != l.view_h); }
+
 // ---- What must be in place before four views may be drawn ----
 // Off unless every one is ready: without single pass the extra views cost more CPU than they save, and the
 // engine turns Lumen off above two views and gives later pairs the first pair's sun shadows and no hair.

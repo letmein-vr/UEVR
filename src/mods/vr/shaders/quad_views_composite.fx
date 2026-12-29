@@ -56,6 +56,34 @@ float4 Enlarged(Texture2D<float4> from, float2 at, float2 low, float2 high, floa
     return clamp(sum, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
 }
 
+// How much of the inner view shows, `at` pixels from its corner.
+float InnerWeight(float2 at, float4 window)
+{
+    const float2 to_end = window.zw - at;
+    const float2 band = window.zw * 0.1;
+    const float2 start_weight = float2(window.x > 0.0 ? at.x / band.x : 1.0, window.y > 0.0 ? at.y / band.y : 1.0);
+    const float2 end_weight = float2(window.x + window.z < Eye.x ? to_end.x / band.x : 1.0, window.y + window.w < Eye.y ? to_end.y / band.y : 1.0);
+    const float2 edges = min(start_weight, end_weight);
+    return any(at < 0.0) || any(to_end <= 0.0) ? 0.0 : saturate(min(edges.x, edges.y));
+}
+
+// For OFXR-Bridge: the outer views alone, side by side, as large as they were drawn.
+[RootSignature(CompositeRS)]
+float4 OuterPixelShader(float4 position : SV_Position) : SV_Target0
+{
+    const uint eye = position.x >= Outer.x ? 1 : 0;
+    return float4(Grid.Load(int3(int2(position.xy) + int2(eye * (Cell.x - Outer.x), 0), 0)).rgb, 1.0);
+}
+
+// And the inner views, with how much of them shows as alpha. The colour is not multiplied by it.
+[RootSignature(CompositeRS)]
+float4 InnerPixelShader(float4 position : SV_Position) : SV_Target0
+{
+    const uint eye = position.x >= Window[0].z ? 1 : 0;
+    const float2 at = position.xy - float2(eye * Window[0].z, 0.0);
+    return float4(Grid.Load(int3(int2(at) + int2(eye * Cell.x, Cell.y), 0)).rgb, InnerWeight(at, Window[eye]));
+}
+
 [RootSignature(CompositeRS)]
 float4 CompositePixelShader(float4 position : SV_Position) : SV_Target0
 {
@@ -68,12 +96,7 @@ float4 CompositePixelShader(float4 position : SV_Position) : SV_Target0
     float2 size;
     Grid.GetDimensions(size.x, size.y);
     const float2 from_start = p - window.xy;
-    const float2 to_end = window.zw - from_start;
-    const float2 band = window.zw * 0.1;
-    const float2 start_weight = float2(window.x > 0.0 ? from_start.x / band.x : 1.0, window.y > 0.0 ? from_start.y / band.y : 1.0);
-    const float2 end_weight = float2(window.x + window.z < Eye.x ? to_end.x / band.x : 1.0, window.y + window.w < Eye.y ? to_end.y / band.y : 1.0);
-    const float2 edges = min(start_weight, end_weight);
-    float weight = any(from_start < 0.0) || any(to_end <= 0.0) ? 0.0 : saturate(min(edges.x, edges.y));
+    float weight = InnerWeight(from_start, window);
 
     float4 inner = 0.0;
     [branch] if (eye + 1 == uint(abs(MadeEye)))

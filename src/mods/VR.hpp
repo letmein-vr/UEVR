@@ -865,6 +865,8 @@ public:
         return uint32_t(test >= 0 ? test : (std::max)(0, m_quad_outer_level->value()));
     }
 
+    bool is_quad_split_wanted() const; // Two pictures instead of the whole eyes, for OFXR-Bridge.
+
     uevr::quad_views::FastDlss get_fast_dlss() const {
         using enum uevr::quad_views::FastDlss;
         return m_quad_fast_dlss_all->value() || uevr::quad_views::SpeedTest::get().now().fast_dlss ? EVERYWHERE : m_quad_fast_dlss->value() ? SURROUNDINGS : NOWHERE;
@@ -1880,6 +1882,8 @@ private:
     const ModToggle::Ptr m_quad_warp_automatic{ ModToggle::create(generate_name("QuadWarpAutomatic"), true) }; // WarpChoice.hpp
     const ModToggle::Ptr m_quad_both_centres{ ModToggle::create(generate_name("QuadDrawBothSharp"), false) };
     const ModCombo::Ptr m_quad_outer_level{ ModCombo::create(generate_name("QuadOuterDLSS"), {"Same as the Game", "Quality", "Balanced", "Performance", "Ultra Performance"}, 2) };
+    // With OFXR-Bridge: outer views and sharp areas as two pictures, so frames are not generated of the enlarged whole.
+    const ModToggle::Ptr m_quad_split{ ModToggle::create(generate_name("QuadSplitForBridge"), true) };
     const ModToggle::Ptr m_quad_fast_dlss{ ModToggle::create(generate_name("QuadFastDLSS"), true) };
     const ModToggle::Ptr m_quad_edge_rr{ ModToggle::create(generate_name("QuadEdgeRayReconstruction"), false) };
     const ModToggle::Ptr m_quad_fast_dlss_all{ ModToggle::create(generate_name("QuadFastDLSSAll"), false) };
@@ -2232,6 +2236,7 @@ public:
             *m_quad_edge_rr,
             *m_steady_camera,
             *m_quad_fast_dlss,
+            *m_quad_split,
             *m_quad_fast_dlss_all,
             *m_lens_mask,
             *m_lens_mask_size,

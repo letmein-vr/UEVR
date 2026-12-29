@@ -444,6 +444,16 @@ int main(int argc, char** argv) {
     }
     const auto m = projection(-1.2, 1.0, -1.1, 0.9);
     EXPECT(window_projection(m, {0, 0, layout.eye_w, layout.eye_h}, layout.eye_w, layout.eye_h) == m);
+    // The angles told to the headset for a part of the eye are those its projection was made of, cropped picture or not.
+    for (const Rect& window : {Rect{0, 0, layout.eye_w, layout.eye_h}, Rect{100, 60, layout.view_w, layout.view_h}, Rect{int32_t(layout.eye_w - layout.view_w), 0, layout.view_w, layout.view_h}}) {
+        const auto lens = window_projection(m, window, layout.eye_w, layout.eye_h);
+        const std::array<double, 4> bounds{0.1, 0.95, 0.05, 0.9};
+        const auto tan_x = [&](double p) { return (p * 2 - 1 - m[2][0]) / m[0][0]; };
+        const auto tan_y = [&](double p) { return (1 - p * 2 - m[2][1]) / m[1][1]; };
+        const auto got = part_tangents({tan_x(bounds[0]), tan_x(bounds[1]), tan_y(bounds[2]), tan_y(bounds[3])}, bounds, window, layout.eye_w, layout.eye_h);
+        const std::array<double, 4> want{(-1 - lens[2][0]) / lens[0][0], (1 - lens[2][0]) / lens[0][0], (1 - lens[2][1]) / lens[1][1], (-1 - lens[2][1]) / lens[1][1]};
+        for (int i = 0; i < 4; ++i) { EXPECT(std::fabs(got[i] - want[i]) < 1e-9); }
+    }
 
     // The window: on the gaze, still under noise, inside the picture, and safe with a bad sample.
     WindowPlacer placer;

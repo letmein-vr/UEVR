@@ -42,6 +42,8 @@ call :CompileShader bl4_reticle_key ps SpritePixelShaderRemove
 call :CompileShader bl4_reticle_key ps SpritePixelShaderHudEdge
 call :CompileShader quad_views_composite vs CompositeVertexShader
 call :CompileShader quad_views_composite ps CompositePixelShader
+call :CompileShader quad_views_composite ps OuterPixelShader
+call :CompileShader quad_views_composite ps InnerPixelShader
 call :CompileShader quad_views_warp vs SeedVertexShader
 call :CompileShader quad_views_warp ps SeedPixelShader
 call :CompileShader quad_views_warp vs WarpVertexShader

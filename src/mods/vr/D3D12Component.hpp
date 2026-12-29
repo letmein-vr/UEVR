@@ -305,6 +305,8 @@ private:
     void composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_RESOURCE_STATES state, UINT backbuffer_index);
     uevr::quad_views::Compositor m_quad_view_compositor{};
     uevr::quad_views::PresentOrder m_quad_view_order{};
+    uevr::quad_views::Split m_quad_split{}; // This present's, if its two pictures were drawn.
+    bool submit_quad_split(VR* vr);
     std::array<d3d12::CommandContext, 3> m_quad_view_commands{};
     d3d12::CommandContext m_shf_mono_scene_commands{};
     bool m_shf_scene_retirement_deferred{};
@@ -418,6 +420,8 @@ private:
         void initialize(XrSessionCreateInfo& session_info);
         std::optional<std::string> create_swapchains();
         void destroy_swapchains();
+        bool ensure_quad_split(const uevr::quad_views::Layout& layout, ID3D12Resource* like);
+        void wait_for_quad_split();
         bool ensure_dispatch_movie(uint32_t width, uint32_t height, uint64_t epoch);
         bool copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame);
         bool retire_dispatch_movie(bool drain);

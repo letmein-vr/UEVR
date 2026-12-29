@@ -384,6 +384,16 @@ static void run(IDXGIAdapter* adapter, const char* name, bool timing) {
     EXPECT(!compositor.record(list.Get(), layout, {at(0, 0), at(room_x + 1, 0)}, D3D12_RESOURCE_STATE_RENDER_TARGET));
     EXPECT(!compositor.record(list.Get(), make_layout(layout.eye_w / 2, layout.eye_h, 50), {}, D3D12_RESOURCE_STATE_RENDER_TARGET));
 
+    // The two pictures for OFXR-Bridge, made alongside.
+    EXPECT(can_split(layout) && !compositor.sheets_fit(layout) && compositor.setup_sheets(device.Get(), layout) && compositor.sheets_fit(layout));
+    std::array<ComPtr<ID3D12Resource>, 2> sheet_back; std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 2> sheet_place{};
+    for (const bool inner : {false, true}) {
+        const auto d = compositor.sheet(inner)->GetDesc(); UINT64 bytes{};
+        device->GetCopyableFootprints(&d, 0, 1, 0, &sheet_place[inner], nullptr, nullptr, &bytes);
+        const D3D12_HEAP_PROPERTIES back{D3D12_HEAP_TYPE_READBACK};
+        const D3D12_RESOURCE_DESC flat{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        HR(device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &flat, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sheet_back[inner])));
+    }
     UINT64 fence_value{};
     // UEVR may hold the target in either of these states. Presented twice, the picture must not change.
     for (const int times_presented : {1, 2}) for (const auto state : {D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE}) for (const auto& windows : cases) {
@@ -399,14 +409,21 @@ static void run(IDXGIAdapter* adapter, const char* name, bool timing) {
         list->CopyTextureRegion(&texture, 0, 0, 0, &from, nullptr);
         barrier(D3D12_RESOURCE_STATE_COPY_DEST, state);
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-        for (int n = 1; n < times_presented; ++n) { EXPECT(compositor.record(list.Get(), layout, windows, state)); }
+        for (int n = 1; n < times_presented; ++n) { EXPECT(compositor.record(list.Get(), DrawnFrame{0, layout, windows}, state, true)); }
         if (times_presented > 1) { list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0); }
-        EXPECT(compositor.record(list.Get(), layout, times_presented > 1 ? cases[0] : windows, state));
+        EXPECT(compositor.record(list.Get(), DrawnFrame{0, layout, times_presented > 1 ? cases[0] : windows}, state, true));
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, times.Get(), 0);
         barrier(state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyTextureRegion(&to, 0, 0, 0, &texture, nullptr);
         barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (const bool inner : {false, true}) {
+            D3D12_RESOURCE_BARRIER r{}; r.Transition = {compositor.sheet(inner), 0, Compositor::SHEET_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE}; list->ResourceBarrier(1, &r);
+            D3D12_TEXTURE_COPY_LOCATION a{sheet_back[inner].Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, b{compositor.sheet(inner), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            a.PlacedFootprint = sheet_place[inner];
+            list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+            std::swap(r.Transition.StateBefore, r.Transition.StateAfter); list->ResourceBarrier(1, &r);
+        }
         HR(list->Close());
         ID3D12CommandList* const lists[]{list.Get()};
         queue->ExecuteCommandLists(1, lists);
@@ -443,6 +460,21 @@ static void run(IDXGIAdapter* adapter, const char* name, bool timing) {
         readback->Unmap(0, nullptr);
         EXPECT(wrong == 0);
         if (wrong) { std::printf("  %s: %lld wrong, worst %.2f of 255\n", name, wrong, worst); }
+        for (const bool inner : {false, true}) {
+            HR(sheet_back[inner]->Map(0, nullptr, reinterpret_cast<void**>(&data)));
+            const uint32_t w = inner ? layout.view_w : layout.outer_w, h = inner ? layout.view_h : layout.outer_h;
+            long long off = 0;
+            for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w * 2; ++x) {
+                const uint32_t eye = x / w, px = x % w;
+                const auto cell = layout.rect(view_of(eye, inner));
+                const auto* const got = data + sheet_place[inner].Offset + size_t(y) * sheet_place[inner].Footprint.RowPitch + x * 4;
+                for (int c = 0; c < 3; ++c) { off += got[c] != uint8_t(texel(cell.x + int(px), cell.y + int(y), c)); }
+                const float alpha = inner ? inner_weight({windows[eye].x + px + 0.5f, windows[eye].y + y + 0.5f}, windows[eye], layout.eye_w, layout.eye_h) * 255 : 255.0f;
+                off += std::fabs(got[3] - alpha) > 1.0f;
+            }
+            sheet_back[inner]->Unmap(0, nullptr);
+            EXPECT(off == 0);
+        }
     }
     UINT64 *stamps{}, frequency{};
     if (timing && SUCCEEDED(queue->GetTimestampFrequency(&frequency)) && SUCCEEDED(times->Map(0, nullptr, reinterpret_cast<void**>(&stamps)))) {

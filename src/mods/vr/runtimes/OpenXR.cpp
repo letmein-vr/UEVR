@@ -4057,6 +4057,9 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 
         has_depth = has_depth && this->swapchains.contains((uint32_t)OpenXR::SwapchainIndex::DEPTH);
     }
+    const bool split = this->quad_split.active && !is_afr && !has_native_stereo_array && packed_stereo == nullptr &&
+        this->swapchains.contains((uint32_t)SwapchainIndex::QUAD_OUTER) && this->swapchains.contains((uint32_t)SwapchainIndex::QUAD_INNER);
+    if (split) { has_depth = false; }
 
     const auto submit_state = this->get_submit_state();
     const auto& pipelined_stage_views = submit_state.stage_views;
@@ -4213,6 +4216,32 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         layer.viewCount = (uint32_t)projection_layer_views.size();
         layer.views = projection_layer_views.data();
         layer.layerFlags = 0;
+
+        if (split && projection_layer_views.size() == 2) {
+            // Both pictures lie in the whole eye's plane: the same head position, each with its own part of the angles.
+            const auto& s = this->quad_split;
+            auto& inner_views = this->end_frame_data.quad_inner_views;
+            for (int i = 0; i < 2; ++i) {
+                auto& outer = projection_layer_views[i];
+                const std::array<double, 4> whole{std::tan(outer.fov.angleLeft), std::tan(outer.fov.angleRight), std::tan(outer.fov.angleUp), std::tan(outer.fov.angleDown)};
+                const std::array<double, 4> bounds{view_bounds[i][0], view_bounds[i][1], view_bounds[i][2], view_bounds[i][3]};
+                const auto place = [&](XrCompositionLayerProjectionView& view, SwapchainIndex index, const uevr::quad_views::Rect& part, uint32_t w, uint32_t h) {
+                    const auto t = uevr::quad_views::part_tangents(whole, bounds, part, s.layout.eye_w, s.layout.eye_h);
+                    view.next = nullptr;
+                    view.fov = {float(std::atan(t[0])), float(std::atan(t[1])), float(std::atan(t[2])), float(std::atan(t[3]))};
+                    view.subImage.swapchain = this->swapchains[(uint32_t)index].handle;
+                    view.subImage.imageArrayIndex = 0;
+                    view.subImage.imageRect = {{int32_t(w) * i, 0}, {int32_t(w), int32_t(h)}};
+                };
+                inner_views[i] = outer;
+                place(inner_views[i], SwapchainIndex::QUAD_INNER, s.windows[i], s.layout.view_w, s.layout.view_h);
+                place(outer, SwapchainIndex::QUAD_OUTER, {0, 0, s.layout.eye_w, s.layout.eye_h}, s.layout.outer_w, s.layout.outer_h);
+            }
+            auto inner_layer = layer;
+            inner_layer.views = inner_views.data();
+            inner_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+            projection_layer_cache.push_back(inner_layer);
+        }
 
         if (movie_eligible && dispatch_movie.allow_handoff && !dispatch_movie.epoch &&
             session_state == XR_SESSION_STATE_FOCUSED && !wants_reinitialize && !wants_reset_origin) {

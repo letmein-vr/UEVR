@@ -2309,6 +2309,7 @@ static void log_view_draws(bool wanted) {
 }
 
 void D3D12Component::composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_RESOURCE_STATES state, UINT backbuffer_index) {
+    m_quad_split = {};
     auto* const hook = vr->m_fake_stereo_hook.get();
     if (hook == nullptr) { return; }
 
@@ -2346,12 +2347,38 @@ void D3D12Component::composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_R
     }
     std::scoped_lock lock{commands.mtx};
     m_quad_view_compositor.set_tint(uevr::quad_views::g_test_warp_tint.load(std::memory_order_relaxed));
-    if (m_quad_view_compositor.record(commands.cmd_list.Get(), *drawn, state)) {
+    bool split = vr->is_quad_split_wanted() && !drawn->eye && uevr::quad_views::can_split(drawn->layout);
+    if (split && !m_quad_view_compositor.sheets_fit(drawn->layout)) {
+        for (auto& c : m_quad_view_commands) { c.wait(INFINITE); }
+        m_openxr.wait_for_quad_split();
+        split = m_quad_view_compositor.setup_sheets(g_framework->get_d3d12_hook()->get_device(), drawn->layout);
+    }
+    if (m_quad_view_compositor.record(commands.cmd_list.Get(), *drawn, state, split)) {
+        // Where the count did not say which frame this is, the picture may be the last one again, and its sharp areas elsewhere: the whole eyes are always right.
+        if (split && presented) { m_quad_split = {true, drawn->layout, drawn->windows}; }
+        if (split) {
+            static uint32_t frames{}, whole{};
+            ++frames; whole += !presented;
+            SPDLOG_INFO_EVERY_N_SEC(10, "[QuadSplit] Outer views {}x{} and sharp areas {}x{} handed over as two pictures; whole eyes instead {} of {} times",
+                drawn->layout.outer_w, drawn->layout.outer_h, drawn->layout.view_w, drawn->layout.view_h, whole, frames);
+        }
         commands.has_commands = true;
         commands.execute();
     } else {
         SPDLOG_ERROR_EVERY_N_SEC(1, "[QuadViews] Frame {} does not match the target", drawn->frame);
     }
+}
+
+// The two pictures instead of the whole eyes. False: hand over the whole eyes.
+bool D3D12Component::submit_quad_split(VR* vr) {
+    using Index = runtimes::OpenXR::SwapchainIndex;
+    vr->m_openxr->quad_split = {};
+    if (!m_quad_split.active || !m_quad_view_compositor.sheets_fit(m_quad_split.layout) || !m_openxr.ensure_quad_split(m_quad_split.layout, m_quad_view_compositor.sheet(false))) { return false; }
+    for (const bool inner : {false, true}) {
+        if (!m_openxr.copy((uint32_t)(inner ? Index::QUAD_INNER : Index::QUAD_OUTER), m_quad_view_compositor.sheet(inner), std::nullopt, std::nullopt, uevr::quad_views::Compositor::SHEET_STATE, nullptr)) { return false; }
+    }
+    vr->m_openxr->quad_split = m_quad_split;
+    return true;
 }
 
 vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
@@ -5702,6 +5729,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             } else {
                 // Copy over the entire double wide, or submit native stereo as texture-array slices.
+                vr->m_openxr->quad_split = {};
                 if (suppress_scene_copy) {
                     SPDLOG_INFO_EVERY_N_SEC(2, "[OpenXR][debug] Skipping double-wide scene copy for perf isolation");
                     if (!debug_submit_empty_frame) {
@@ -5795,7 +5823,9 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                                 (scene_source_state == D3D12_RESOURCE_STATE_RENDER_TARGET || ue59_present_scene) &&
                                 openxr_runtime->frame_state.shouldRender == XR_TRUE;
                             if (!omit_native_fix_scene) {
-                                m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), scene_source_state, nullptr);
+                                if (use_2d_screen || !submit_quad_split(vr)) {
+                                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), scene_source_state, nullptr);
+                                }
                             } else {
                                 m_last_native_fix_guarded_serial = stale_native_capture.serial;
                             }
@@ -5804,7 +5834,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         }
                     }
 
-                    if (!omit_native_fix_scene && scene_depth_tex != nullptr && !native_stereo_array_submit_active) {
+                    if (!omit_native_fix_scene && scene_depth_tex != nullptr && !native_stereo_array_submit_active && !vr->m_openxr->quad_split.active) {
                         m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DEPTH, scene_depth_tex.Get(), ENGINE_SRC_DEPTH, nullptr);
                     }
                 }
@@ -7059,6 +7089,7 @@ void D3D12Component::on_reset(VR* vr) {
         commands.reset();
     }
     m_quad_view_compositor.reset();
+    m_quad_split = {};
 
     m_openvr.ui_tex.reset();
     m_game_ui_tex.reset();
@@ -7979,6 +8010,57 @@ void D3D12Component::OpenXR::ensure_native_array(bool during_setup) {
     } catch (...) {
         SPDLOG_WARN("[OpenXR][native] Array initialization failed; keeping double-wide submit");
     }
+}
+
+void D3D12Component::OpenXR::wait_for_quad_split() {
+    std::scoped_lock lock{mtx};
+    for (const auto index : {runtimes::OpenXR::SwapchainIndex::QUAD_OUTER, runtimes::OpenXR::SwapchainIndex::QUAD_INNER}) {
+        if (const auto it = contexts.find((uint32_t)index); it != contexts.end()) { for (auto& texture : it->second.texture_contexts) { texture->commands.wait(INFINITE); } }
+    }
+}
+
+// Swapchains for the two pictures of quad views, as large as those are. `like`: what will be copied into them.
+bool D3D12Component::OpenXR::ensure_quad_split(const uevr::quad_views::Layout& layout, ID3D12Resource* like) {
+    std::scoped_lock lock{mtx};
+    auto& runtime = *VR::get()->m_openxr;
+    static XrSession refused{XR_NULL_HANDLE}; // Not tried again every frame.
+    if (runtime.session == XR_NULL_HANDLE || refused == runtime.session) { return false; }
+    std::scoped_lock swapchain_lock{runtime.swapchain_mtx};
+    for (const bool inner : {false, true}) {
+        const auto index = (uint32_t)(inner ? runtimes::OpenXR::SwapchainIndex::QUAD_INNER : runtimes::OpenXR::SwapchainIndex::QUAD_OUTER);
+        const uint32_t w = (inner ? layout.view_w : layout.outer_w) * 2, h = inner ? layout.view_h : layout.outer_h;
+        const auto old = runtime.swapchains.find(index);
+        if (old != runtime.swapchains.end() && contexts.contains(index) && old->second.width == int32_t(w) && old->second.height == int32_t(h)) { continue; }
+        if (old != runtime.swapchains.end()) {
+            if (const auto it = contexts.find(index); it != contexts.end()) {
+                if (it->second.num_textures_acquired > 0) { release_acquired(index); }
+                for (auto& texture : it->second.texture_contexts) { texture->commands.wait(INFINITE); }
+                contexts.erase(it);
+            }
+            xrDestroySwapchain(old->second.handle);
+            runtime.swapchains.erase(old);
+        }
+        auto created = uevr::dispatch_movie::create_images<XrSwapchainImageD3D12KHR>(runtime.session, w, h, XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        SwapchainContext made;
+        bool good = created && uevr::native_array::format_family(created->images[0].texture->GetDesc().Format) == uevr::native_array::format_family(like->GetDesc().Format);
+        if (good) {
+            made.textures = std::move(created->images);
+            for (auto& image : made.textures) {
+                auto texture = std::make_unique<d3d12::TextureContext>();
+                good = good && texture->commands.setup(inner ? L"Quad Views Inner" : L"Quad Views Outer");
+                made.texture_contexts.push_back(std::move(texture));
+            }
+        }
+        if (!good) {
+            refused = runtime.session;
+            SPDLOG_WARN("[QuadSplit] No swapchain of {}x{} (format {}): the whole eyes are handed over", w, h, (uint32_t)like->GetDesc().Format);
+            return false;
+        }
+        contexts[index] = std::move(made);
+        runtime.swapchains[index] = {std::exchange(created->handle, XR_NULL_HANDLE), int32_t(w), int32_t(h)};
+        SPDLOG_INFO("[QuadSplit] Swapchain for the {} made: {}x{}", inner ? "sharp areas" : "outer views", w, h);
+    }
+    return true;
 }
 
 bool D3D12Component::OpenXR::ensure_dispatch_movie(uint32_t width, uint32_t height, uint64_t epoch) {

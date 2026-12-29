@@ -28,6 +28,7 @@
 #include "../HiddenArea.hpp"
 #include "Mod.hpp"
 #include "../DispatchMovieOpenXR.hpp"
+#include "../QuadViews.hpp"
 #include "../ControllerTouchBindings.hpp"
 #include "../NativeOpenXRArrayPolicy.hpp"
 #include "../NativeOpenXRWaitOnly.hpp"
@@ -318,6 +319,7 @@ public:
         std::vector<XrCompositionLayerProjectionView> projection_layer_views{};
         std::vector<XrCompositionLayerDepthInfoKHR> depth_layers{};
         std::vector<XrCompositionLayerProjection> projection_layer_cache{};
+        std::array<XrCompositionLayerProjectionView, 2> quad_inner_views{};
 
         void clear() {
             layers.clear();
@@ -326,6 +328,7 @@ public:
             projection_layer_cache.clear();
         }
     } end_frame_data{};
+    uevr::quad_views::Split quad_split{}; // What the last scene copy put into QUAD_OUTER and QUAD_INNER. Presenting thread only.
 
     static constexpr auto QUEUE_SIZE = 6;
     std::array<PipelineState, QUEUE_SIZE> pipeline_states{};
@@ -595,6 +598,10 @@ public:
 
         // Independent of scene/UI ranges; never changes existing indices.
         DISPATCH_MOVIE = 100,
+
+        // Quad views as two pictures (uevr::quad_views::Split), made when first needed.
+        QUAD_OUTER = 101,
+        QUAD_INNER = 102,
     };
 
     void clear_cached_swapchain_dimensions() {
