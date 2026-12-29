@@ -393,10 +393,18 @@ void Framework::command_thread() {
     }
 }
 
+// The log of the run before is kept: log-1.txt is the last one, log-4.txt the oldest.
+static std::string fresh_log(const std::filesystem::path& folder) {
+    std::error_code ignored{};
+    const auto old = [&](int n) { return n == 0 ? folder / "log.txt" : folder / ("log-" + std::to_string(n) + ".txt"); };
+    for (int n = 3; n >= 0; --n) { if (std::filesystem::exists(old(n), ignored)) { std::filesystem::rename(old(n), old(n + 1), ignored); } }
+    return old(0).string();
+}
+
 Framework::Framework(HMODULE framework_module)
     : m_framework_module{framework_module}
     , m_game_module{GetModuleHandle(0)},
-    m_logger{spdlog::basic_logger_mt("UnrealVR", (get_persistent_dir() / "log.txt").string(), true)},
+    m_logger{spdlog::basic_logger_mt("UnrealVR", fresh_log(get_persistent_dir()), true)},
     m_vr{std::make_shared<VR>()}
 {
     std::scoped_lock __{m_constructor_mutex};

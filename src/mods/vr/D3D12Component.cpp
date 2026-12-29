@@ -57,6 +57,7 @@
 #include "UE58NativeFix.hpp"
 #include "CommandListHooks.hpp"
 #include "CpuTimes.hpp"
+#include "ThreadTimes.hpp"
 #include "CardMemoryMemo.hpp"
 #include "GpuTimes.hpp"
 #include "WarpChoice.hpp"
@@ -2651,6 +2652,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         using uevr::quad_views::CpuTimes;
         [[maybe_unused]] static const bool memo = uevr::quad_views::CardMemoryMemo::install(g_framework->get_d3d12_hook()->get_device()->GetAdapterLuid());
         const bool quad_views = vr->m_fake_stereo_hook->get_quad_views_frame((uint32_t)vr->m_render_frame_count).has_value();
+        uevr::quad_views::ThreadTimes::get().frame(quad_views, vr->get_quad_frame_warp());
         // The render thread is only timed in Stalker 2 with Native Stereo Fix off, which is where quad views can run.
         if (const auto report = CpuTimes::get().present(quad_views); report && report->threads[CpuTimes::RENDER] > 0) {
             SPDLOG_INFO("[CpuTimes] Quad views {}: {:.1f} ms between frames. CPU per frame: game thread {:.1f} ms, render thread {:.1f} ms, presenting thread {:.1f} ms, all threads {:.1f} ms ({} frames)",
