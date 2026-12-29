@@ -73,6 +73,8 @@
 #include "vr/CommandListHooks.hpp"
 #include "vr/DriverThreads.hpp"
 #include "vr/FrameArrivalWatch.hpp"
+#include "vr/FrameParts.hpp"
+#include "vr/ThreadTimes.hpp"
 #include "vr/UploadMemory.hpp"
 #include "vr/QuestChecks.hpp"
 #include "vr/RainPicture.hpp"
@@ -5373,6 +5375,7 @@ bool VR::should_defer_stalker2_openxr_frame_for_transition(const char* reason) {
 void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     ZoneScopedN(__FUNCTION__);
     uevr::quad_views::StallWatch::get().tick();
+    uevr::quad_views::FrameParts::get().tick();
     uevr::quad_views::DriverThreads::run();
     uevr::quad_views::VisibleCheck::new_frame();
 
@@ -9365,6 +9368,7 @@ void VR::on_present() {
     }
 
     update_camera_data(m_render_frame_count);
+    uevr::quad_views::FrameParts::get().present_in(uint32_t(m_render_frame_count));
 
     // From before the wait for the headset until UEVR's copies are submitted, in every rendering method.
     const bool hold_game_queue = g_framework->is_dx12();
@@ -9468,6 +9472,7 @@ void VR::on_post_present() {
     utility::pacing::ScopedEvent pacing_post_present{utility::pacing::Stage::post_present};
     FrameMarkNamed("Present");
     ZoneScopedN(__FUNCTION__);
+    utility::ScopeGuard frame_parts_guard{[]() { uevr::quad_views::FrameParts::get().present_out(uevr::quad_views::ThreadTimes::get().state()); }};
 
     const auto is_same_frame = m_render_frame_count > 0 && m_render_frame_count == m_frame_count;
 

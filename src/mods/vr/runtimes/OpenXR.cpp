@@ -27,6 +27,7 @@
 #include "../../../utility/Logging.hpp"
 #include "../../../utility/PacingRecorder.hpp"
 #include "../FrameArrivalWatch.hpp"
+#include "../FrameParts.hpp"
 #include "../SpikeWatch.hpp"
 #include "OpenXR.hpp"
 #include "../NativeOpenXRArrayPolicy.hpp"
@@ -1371,6 +1372,7 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
     auto result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_wait{uevr::quad_views::SpeedTest::WAIT_FRAME}; return xrWaitFrame(this->session, &frame_wait_info, &local_frame_state); }();
     const auto wait_frame_end = std::chrono::steady_clock::now();
     const auto wait_frame_duration = wait_frame_end - wait_frame_start;
+    uevr::quad_views::FrameParts::get().waited(std::chrono::duration_cast<std::chrono::nanoseconds>(wait_frame_duration).count());
     {
         static const size_t perf_slot = uevr::perf::FrameProfiler::get().slot("OpenXR.xrWaitFrame (blocked)");
         uevr::perf::FrameProfiler::get().add(perf_slot, std::chrono::duration<double, std::micro>{wait_frame_duration}.count());
@@ -4286,7 +4288,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     pacing_end.data().runtime_id = diagnostic_id;
     pacing_end.data().wait_sequence = last_wait_trace_sequence;
     pacing_end.data().display_time = frame_end_info.displayTime;
-    auto result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_end{uevr::quad_views::SpeedTest::END_FRAME}; return xrEndFrame(this->session, &frame_end_info); }();
+    auto result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_end{uevr::quad_views::SpeedTest::END_FRAME}; const auto from = uevr::quad_views::FrameParts::now(); const auto ended = xrEndFrame(this->session, &frame_end_info); uevr::quad_views::FrameParts::get().ended(uevr::quad_views::FrameParts::now() - from); return ended; }();
     pacing_end.finish(static_cast<int32_t>(result));
     if (keep_independent_ui && result == XR_SUCCESS) {
         const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;

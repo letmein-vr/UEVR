@@ -31,6 +31,8 @@ public:
         if (!m_on.exchange(true)) { std::thread{[this] { watch(); }}.detach(); }
     }
 
+    int state() const { return m_state.load(std::memory_order_relaxed); } // 0 quad views off, 1 on, more: with the frame warp.
+
     // Workers of one kind count as one: "Foreground Worker #3" and "#4" are both "Foreground Worker".
     static std::string kind(std::wstring_view name) {
         std::string out{};

@@ -184,6 +184,7 @@
 #include "SpareMemory.hpp"
 #include "VisibleCheck.hpp"
 #include "FrameArrivalWatch.hpp"
+#include "FrameParts.hpp"
 #include "SpikeWatch.hpp"
 #include "CommandListHooks.hpp"
 #include "Stalker2Pipelines.hpp"
@@ -6578,6 +6579,7 @@ bool begin_frame(bool view_states_ready) {
     static uint32_t timed_frame{};
     if (std::exchange(timed_frame, (uint32_t)g_frame_count) != (uint32_t)g_frame_count) {
         uevr::quad_views::CpuTimes::get().tick(uevr::quad_views::CpuTimes::GAME);
+        uevr::quad_views::FrameParts::get().cameras(uint32_t(g_frame_count));
         uevr::quad_views::GpuProfiler::get().mark('G', g_frame_count);
     }
 
@@ -32531,6 +32533,7 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
     }
 
     const auto frame_count = *(uint32_t*)((uintptr_t)&view_family + SceneViewExtensionAnalyzer::frame_count_offset);
+    uevr::quad_views::FrameParts::get().render(frame_count);
     struct NativePreRenderKey {
         uint32_t frame{};
         uintptr_t family{};
