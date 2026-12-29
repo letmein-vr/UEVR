@@ -33,6 +33,7 @@ static_assert(sizeof(GazeLayerView) == 88 && sizeof(GazeLayerSnapshot) == 368);
 // Test runs only: a made-up gaze for both eyes, in thousandths of a tangent (x right, y up). OFF: the eye tracker's.
 inline constexpr int32_t TEST_GAZE_OFF = 1 << 30;
 inline std::atomic<int32_t> g_test_gaze_x{TEST_GAZE_OFF}, g_test_gaze_y{0};
+inline std::atomic<bool> g_test_gaze_wander{}; // With gaze_x set: moves all the time, as real eyes do.
 inline std::atomic<bool> g_test_share_light{true}; // Tests compare with and without.
 inline std::atomic<bool> g_test_merge_culling{true};
 inline std::atomic<bool> g_test_merge_materials{true}; // One run of each Nanite material for all views, see MaterialTwins.hpp.

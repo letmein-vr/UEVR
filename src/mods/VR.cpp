@@ -8985,6 +8985,7 @@ void VR::on_frame() {
                     if (name == "merge_culling") { uevr::quad_views::g_test_merge_culling.store(value != 0); }
                     if (name == "merge_materials") { uevr::quad_views::g_test_merge_materials.store(value != 0); }
                     if (name == "gaze_x") { uevr::quad_views::g_test_gaze_x.store(value); }
+                    if (name == "gaze_wander") { uevr::quad_views::g_test_gaze_wander.store(value != 0); }
                     if (name == "gaze_y") { uevr::quad_views::g_test_gaze_y.store(value); }
                     if (name == "two_views_per_draw") { uevr::quad_views::CommandListHooks::get().twins().set_enabled(value != 0); }
                     if (name == "gpu_profile") { uevr::quad_views::GpuProfiler::get().request(std::filesystem::path{test_dir} / ("gpu" + std::to_string(value) + ".txt"), value >= 10 && value < 100, value >= 100); }

@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -56,6 +57,38 @@ private:
         auto& e = m_ring[m_next % KEPT];
         e.number = m_next++; e.at = Clock::now(); e.queue = queue; e.value = value; e.thread = GetCurrentThreadId(); e.wait = wait;
         std::swap(e.fence, last);
+        count(queue, fence, value, wait, e.at);
+    }
+    // Waits given to the card before anyone gave it the signal: with the card's own scheduling such a wait can block what should end it.
+    void count(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value, bool wait, Clock::time_point at) {
+        if (m_pairs.size() > 400 || m_signalled.size() > 4000) { return; }
+        auto& newest = m_signalled[fence];
+        if (!wait) {
+            newest = std::max(newest, value);
+            for (auto i = m_early.begin(); i != m_early.end();) {
+                if (i->fence != fence || i->value > value) { ++i; continue; }
+                auto& pair = m_pairs[{i->queue, fence}];
+                pair.by = queue; pair.longest = std::max(pair.longest, std::chrono::duration<double, std::milli>(at - i->at).count());
+                i = m_early.erase(i);
+            }
+            return;
+        }
+        auto& pair = m_pairs[{queue, fence}];
+        ++pair.waits;
+        if (newest < value && fence->GetCompletedValue() < value) { ++pair.early; if (m_early.size() < 200) { m_early.push_back({queue, fence, value, at}); } }
+    }
+    void tell_counts() {
+        std::vector<std::string> lines{};
+        {
+            std::scoped_lock _{m_mutex};
+            for (const auto& [key, pair] : m_pairs) {
+                if (pair.waits < 20 && pair.early == 0) { continue; }
+                lines.push_back(fmt::format("queue {:x} '{}' waits on fence {:x}: {} times, {} before its signal was given (by {:x} '{}', up to {:.2f} ms later)", uintptr_t(key.first), name_of(key.first), uintptr_t(key.second),
+                    pair.waits, pair.early, uintptr_t(pair.by), name_of(pair.by), pair.longest));
+            }
+            m_pairs.clear();
+        }
+        for (const auto& line : lines) { spdlog::info("[QueueWatch] Last 10 s: {}", line); }
     }
     static std::string name_of(ID3D12Object* object) {
         wchar_t text[96]{};
@@ -67,9 +100,11 @@ private:
     void watch() {
         uint32_t reports{};
         auto quiet_until = Clock::time_point{};
+        auto next_counts = Clock::now() + std::chrono::seconds(10);
         while (reports < 30) {
             Sleep(50);
             const auto now = Clock::now();
+            if (now > next_counts) { next_counts = now + std::chrono::seconds(10); tell_counts(); }
             if (now < quiet_until) { continue; }
             std::vector<Entry> all{};
             {
@@ -106,5 +141,10 @@ private:
     std::mutex m_mutex{};
     uint64_t m_next{};
     std::array<Entry, KEPT> m_ring{};
+    struct Pair { uint32_t waits{}, early{}; ID3D12CommandQueue* by{}; double longest{}; };
+    struct Early { ID3D12CommandQueue* queue{}; ID3D12Fence* fence{}; UINT64 value{}; Clock::time_point at{}; };
+    std::map<std::pair<ID3D12CommandQueue*, ID3D12Fence*>, Pair> m_pairs{};
+    std::map<ID3D12Fence*, UINT64> m_signalled{};
+    std::vector<Early> m_early{};
 };
 } // namespace uevr::quad_views

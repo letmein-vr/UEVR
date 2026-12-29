@@ -61,7 +61,7 @@ public:
             if (SUCCEEDED(list->QueryInterface(id, (void**)other.GetAddressOf()))) { add(other.Get(), false); }
         }
         // The compute queue's lists have a table of their own, which only the stopwatch of test runs needs.
-        if (GetEnvironmentVariableW(L"UEVR_TEST_DIR", nullptr, 0) != 0) {
+        if (GetEnvironmentVariableW(L"UEVR_TEST_DIR", nullptr, 0) != 0 && GetEnvironmentVariableW(L"XR_ENABLE_API_LAYERS", nullptr, 0) == 0) { // With OFXR-Bridge the test game runs what players run.
             Microsoft::WRL::ComPtr<ID3D12CommandAllocator> other_allocator{};
             Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> other{};
             if (SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&other_allocator))) &&

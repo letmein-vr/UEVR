@@ -51,6 +51,10 @@ inline int on_evaluate(uint32_t feature, const void* token, const void** inputs,
     return call_original<int>(g_evaluate, feature, token, inputs, count, list);
 }
 inline bool bridge_enabled() {
+    // The test game loads the bridge for itself alone, so the registry does not name it.
+    char layers[512]{}, test[8]{};
+    if (GetEnvironmentVariableA("UEVR_TEST_DIR", test, sizeof(test)) != 0 && GetEnvironmentVariableA("XR_ENABLE_API_LAYERS", layers, sizeof(layers)) != 0
+        && std::string_view{layers}.find("OFXRBridge") != std::string_view::npos) { return true; }
     for (const auto root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
         HKEY key{};
         if (RegOpenKeyExW(root, L"SOFTWARE\\Khronos\\OpenXR\\1\\ApiLayers\\Implicit", 0, KEY_READ, &key) != ERROR_SUCCESS) { continue; }
@@ -80,6 +84,10 @@ inline void install() {
         // So with the bridge that queue gets only what the game itself gives it, and each view runs its own materials.
         g_test_side_reflections.store(false);
         g_test_merge_materials.store(false);
+        // Experiment: nothing the views share stays on. Without a reset one of these is at fault, with one none of them is.
+        for (auto* const shared : {&g_test_share_light, &g_test_merge_culling, &g_test_share_fog_light, &g_test_share_casters, &g_test_share_sun, &g_test_seen_materials,
+                 &g_test_inner_skip, &g_test_join_eyes, &g_test_one_depth_list, &g_test_spread_sky, &g_test_hair_once, &g_test_lens_mask}) { shared->store(false); }
+        SPDLOG_INFO("[BridgeCamera] Experiment: everything the views share is off");
     }
     SPDLOG_INFO("[BridgeCamera] OFXR-Bridge is on: the cameras of the four views {}", ready() ? "will be passed on" : "cannot be passed on");
 }

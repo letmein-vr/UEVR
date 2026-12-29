@@ -6056,7 +6056,11 @@ void update_gaze() {
     }
 
     if (const auto x = qv::g_test_gaze_x.load(); x != qv::TEST_GAZE_OFF) {
-        const qv::Point made_up{x / 1000.0f, qv::g_test_gaze_y.load() / 1000.0f};
+        qv::Point made_up{x / 1000.0f, qv::g_test_gaze_y.load() / 1000.0f};
+        if (qv::g_test_gaze_wander.load()) { // Eyes that never rest: slow drift, and a jump three times a second.
+            const auto t = GetTickCount64() / 1000.0; const auto jump = std::floor(t * 3);
+            made_up.x += float(0.03 * std::sin(t * 5) + 0.45 * std::sin(jump * 12.9898)); made_up.y += float(0.03 * std::cos(t * 4) + 0.35 * std::sin(jump * 78.233));
+        }
         sample = {made_up, made_up};
     }
 
