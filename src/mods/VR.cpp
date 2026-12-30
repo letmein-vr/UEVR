@@ -478,7 +478,7 @@ uintptr_t hookVtable(void* target, int index, void* detours) {
     return origFunc;
 }
 
-bool VR::is_quad_split_wanted() const { return m_quad_split->value() && uevr::quad_views::bridge_camera::ready() && uevr::quad_views::BridgeState::get().state() == uevr::quad_views::BridgeState::GENERATING; }
+bool VR::is_quad_split_wanted() const { return m_quad_split->value() && uevr::quad_views::bridge_camera::ready() && uevr::quad_views::BridgeState::get().state() == uevr::quad_views::BridgeState::DLSSG; }
 
 std::shared_ptr<VR>& VR::get() {
     //static std::shared_ptr<VR> instance = std::make_shared<VR>();

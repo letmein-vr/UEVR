@@ -329,7 +329,6 @@ public:
         }
     } end_frame_data{};
     uevr::quad_views::Split quad_split{}; // What the last scene copy put into QUAD_OUTER and QUAD_INNER. Presenting thread only.
-    int64_t bridge_step{}; // The headset's step by the last answer of xrWaitFrame, for BridgeState.hpp.
 
     static constexpr auto QUEUE_SIZE = 6;
     std::array<PipelineState, QUEUE_SIZE> pipeline_states{};

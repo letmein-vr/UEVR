@@ -4,7 +4,6 @@
 #include <chrono>
 
 #include "FrameProfiler.hpp"
-#include "../BridgeState.hpp"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -1369,10 +1368,8 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
     pacing_wait.data().session_generation = native_async_session_generation;
     pacing_wait.data().runtime_id = diagnostic_id;
     pacing_wait.data().callsite = static_cast<uint32_t>(callsite);
-    uevr::quad_views::BridgeState::get().pace(this->bridge_step); // Before the wait: the answer tells when the picture will be seen.
     const auto wait_frame_start = std::chrono::steady_clock::now();
     auto result = [&]() { uevr::quad_views::SpeedTest::Timer _speed_test_wait{uevr::quad_views::SpeedTest::WAIT_FRAME}; return xrWaitFrame(this->session, &frame_wait_info, &local_frame_state); }();
-    if (result == XR_SUCCESS) { this->bridge_step = local_frame_state.predictedDisplayPeriod; }
     const auto wait_frame_end = std::chrono::steady_clock::now();
     const auto wait_frame_duration = wait_frame_end - wait_frame_start;
     uevr::quad_views::FrameParts::get().waited(std::chrono::duration_cast<std::chrono::nanoseconds>(wait_frame_duration).count());
