@@ -1884,6 +1884,7 @@ private:
     const ModCombo::Ptr m_quad_outer_level{ ModCombo::create(generate_name("QuadOuterDLSS"), {"Same as the Game", "Quality", "Balanced", "Performance", "Ultra Performance"}, 2) };
     // With OFXR-Bridge: outer views and sharp areas as two pictures, so frames are not generated of the enlarged whole.
     const ModToggle::Ptr m_quad_split{ ModToggle::create(generate_name("QuadSplitForBridge"), true) };
+    const ModToggle::Ptr m_bridge_straight{ ModToggle::create(generate_name("BridgeStraight"), true) };
     const ModToggle::Ptr m_quad_fast_dlss{ ModToggle::create(generate_name("QuadFastDLSS"), true) };
     const ModToggle::Ptr m_quad_edge_rr{ ModToggle::create(generate_name("QuadEdgeRayReconstruction"), false) };
     const ModToggle::Ptr m_quad_fast_dlss_all{ ModToggle::create(generate_name("QuadFastDLSSAll"), false) };
@@ -2237,6 +2238,7 @@ public:
             *m_steady_camera,
             *m_quad_fast_dlss,
             *m_quad_split,
+            *m_bridge_straight,
             *m_quad_fast_dlss_all,
             *m_lens_mask,
             *m_lens_mask_size,

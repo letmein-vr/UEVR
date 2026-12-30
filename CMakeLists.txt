@@ -692,6 +692,7 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 		dxgi
 		d3dcompiler
 		spdlog
+		openxr_loader
 	)
 
 	add_test(NAME quad-views-d3d12-tests COMMAND quad-views-d3d12-tests composite)
@@ -2071,6 +2072,8 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/GpuTimes.hpp"
 	"src/mods/vr/HalloweenNativeFix.hpp"
 	"src/mods/vr/HalloweenRenderTargets.hpp"
+	"src/mods/vr/HeadsetPath.hpp"
+	"src/mods/vr/HeadsetPathCalls.hpp"
 	"src/mods/vr/HeldController.hpp"
 	"src/mods/vr/HellraiserCaptureLayout.hpp"
 	"src/mods/vr/HiFiRushRendererEntry.hpp"

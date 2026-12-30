@@ -2333,6 +2333,7 @@ void OpenXR::destroy() {
         }
 
         xrDestroySession(this->session);
+        uevr::headset_path::path().session_gone();
     }
 
     if (this->instance != nullptr && this->ever_submitted) {

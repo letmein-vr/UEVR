@@ -14,13 +14,16 @@
 #include <mutex>
 #include <vector>
 
+#include "HeadsetPath.hpp"
+
 namespace uevr::empty_frames {
 class Guard {
 public:
     static Guard& get() { static auto* const instance = new Guard{}; return *instance; } // Never destroyed, the bridge's threads outlive us.
 
     // Once there is a session. Does nothing without the bridge or without SteamVR.
-    void install(XrInstance instance) {
+    // `straight`: what the way past the bridge needs of us (HeadsetPath.hpp); without `wanted` there is none.
+    void install(XrInstance instance, headset_path::Path::Setup straight = {}) {
         std::scoped_lock _{m_mutex};
         if (m_tried || GetModuleHandleW(L"XR_APILAYER_XRFrameBridge_diagnostic.dll") == nullptr) { return; }
         const auto steamvr = GetModuleHandleW(L"vrclient_x64.dll");
@@ -41,13 +44,45 @@ public:
         // The end of a swapchain first: a picture must never be repeated without it.
         const bool ok = hook("xrDestroySwapchain", (void*)&on_destroy, m_destroy) && hook("xrEndSession", (void*)&on_end_session, m_end_session) && hook("xrEndFrame", (void*)&on_end, m_end);
         spdlog::info("[EmptyFrames] {}", ok ? "On" : "Could not be set up");
+        if (!ok || !straight.wanted) { return; }
+        const auto find = [&](const char* name, auto& out) { PFN_xrVoidFunction f{}; const bool found = XR_SUCCEEDED(request.get(instance, name, &f)) && f != nullptr; out = (std::remove_reference_t<decltype(out)>)f; return found; };
+        auto& calls = straight.straight;
+        if (!find("xrCreateSwapchain", calls.create) || !find("xrDestroySwapchain", calls.destroy) || !find("xrEnumerateSwapchainImages", calls.images) || !find("xrAcquireSwapchainImage", calls.acquire) ||
+            !find("xrWaitSwapchainImage", calls.wait_image) || !find("xrReleaseSwapchainImage", calls.release) || !hook("xrBeginFrame", (void*)&on_begin, m_begin) || !hook("xrWaitFrame", (void*)&on_wait, m_wait)) {
+            spdlog::warn("[HeadsetPath] Not there: SteamVR's functions could not all be reached");
+            return;
+        }
+        calls.wait = [this](XrSession s, const XrFrameWaitInfo* i, XrFrameState* o) { return m_wait.call<XrResult>(s, i, o); };
+        calls.begin = [this](XrSession s, const XrFrameBeginInfo* i) { return m_begin.call<XrResult>(s, i); };
+        calls.end = [this](XrSession s, const XrFrameEndInfo* i) {
+            count(*i);
+            { std::scoped_lock _{m_mutex}; if (!m_layers.empty()) { forget(); } } // The bridge must not show its old picture again afterwards.
+            return m_end.call<XrResult>(s, i);
+        };
+        straight.bridged = headset_path::loader_calls();
+        headset_path::path().setup(std::move(straight));
+        spdlog::info("[HeadsetPath] Ready");
     }
 
 private:
     static constexpr uint32_t MOST_IN_A_ROW = 30; // A third of a second. After that black is meant (headset taken off, game closing).
     struct Views { std::vector<XrCompositionLayerProjectionView> views; std::vector<XrCompositionLayerDepthInfoKHR> depths; XrCompositionLayerProjection layer; };
 
-    static XrResult XRAPI_PTR on_end(XrSession session, const XrFrameEndInfo* info) { return get().end(session, info); }
+    static XrResult XRAPI_PTR on_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
+        auto& path = headset_path::path();
+        if (path.bridge_wait(state)) { return XR_SUCCESS; }
+        const auto result = get().m_wait.call<XrResult>(session, info, state);
+        if (XR_FAILED(result)) { path.bridge_wait_failed(); }
+        return result;
+    }
+    static XrResult XRAPI_PTR on_begin(XrSession session, const XrFrameBeginInfo* info) { return headset_path::path().bridge_begin() ? XR_SUCCESS : get().m_begin.call<XrResult>(session, info); }
+    static XrResult XRAPI_PTR on_end(XrSession session, const XrFrameEndInfo* info) {
+        auto& path = headset_path::path();
+        if (path.bridge_end()) { return XR_SUCCESS; }
+        const auto result = get().end(session, info);
+        path.bridge_ended();
+        return result;
+    }
     static XrResult XRAPI_PTR on_destroy(XrSwapchain chain) {
         auto& self = get();
         { std::scoped_lock _{self.m_mutex}; if (std::find(self.m_chains.begin(), self.m_chains.end(), chain) != self.m_chains.end()) { self.forget(); } }
@@ -56,6 +91,7 @@ private:
     static XrResult XRAPI_PTR on_end_session(XrSession session) {
         auto& self = get();
         { std::scoped_lock _{self.m_mutex}; self.forget(); }
+        headset_path::path().session_ended();
         return self.m_end_session.call<XrResult>(session);
     }
 
@@ -157,7 +193,7 @@ private:
     uint32_t m_shown{}, m_missed{}, m_rows{}, m_longest{}, m_same{};
     std::chrono::steady_clock::time_point m_count_begun{};
     bool m_tried{};
-    safetyhook::InlineHook m_end{}, m_destroy{}, m_end_session{};
+    safetyhook::InlineHook m_end{}, m_destroy{}, m_end_session{}, m_begin{}, m_wait{};
     std::deque<Views> m_views{}; // Deques: the layers' addresses stay.
     std::deque<XrCompositionLayerQuad> m_quads{};
     std::vector<const XrCompositionLayerBaseHeader*> m_layers{};

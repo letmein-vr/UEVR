@@ -18,7 +18,12 @@
 
 #include "mods/vr/QuadViewCompositor.hpp"
 #include "mods/vr/CommandListHooks.hpp"
+#define XR_USE_PLATFORM_WIN32
+#define XR_USE_GRAPHICS_API_D3D12
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
 #include "mods/vr/DeliveryGuard.hpp"
+#include "mods/vr/HeadsetPath.hpp"
 #pragma comment(lib, "dxguid.lib") // The names of queues.
 #include <d3dcompiler.h>
 #include <DirectXPackedVector.h>
@@ -621,6 +626,103 @@ static void run_counters(IDXGIAdapter* adapter) {
 // Depth, main and sky pass of four views: once drawn view by view, once with the inner views paired, once with all four in
 // one group. Every texel must match
 // to the bit. The main pass draws only where depth is exactly equal, as the engine does for cut-out materials.
+// The way past OFXR-Bridge. A stand-in for SteamVR that takes one owner of the frame loop and nothing out of order, the bridge's thread
+// asking it for frames all the time, and a game whose way changes again and again.
+namespace way {
+struct Runtime { // Rate 5 ms, so that many changes fit into the test.
+    std::mutex m; std::condition_variable changed; int waited{}, begun{}; int wrong{}; uint64_t shown{}, shown_straight{}, empty{}; XrTime last{};
+    std::chrono::steady_clock::time_point next{std::chrono::steady_clock::now()};
+    static constexpr auto STEP = std::chrono::milliseconds(5);
+    XrResult wait(XrFrameState* s) {
+        { std::unique_lock l{m}; if (!changed.wait_for(l, std::chrono::seconds(2), [&] { return waited == 0; })) { ++wrong; } ++waited; next = std::max(next + STEP, std::chrono::steady_clock::now()); s->predictedDisplayTime = last = std::max<XrTime>(last + 1, next.time_since_epoch().count()); s->predictedDisplayPeriod = 5'000'000; s->shouldRender = 1; }
+        std::this_thread::sleep_until(next); return XR_SUCCESS;
+    }
+    XrResult begin() { std::scoped_lock l{m}; if (waited != 1) { ++wrong; } waited = 0; if (begun) { ++wrong; } begun = 1; changed.notify_all(); return XR_SUCCESS; }
+    XrResult end(const XrFrameEndInfo* i, bool straight) { std::scoped_lock l{m}; if (!begun) { ++wrong; } begun = 0; ++shown; shown_straight += straight; empty += i->layerCount == 0; return XR_SUCCESS; }
+} steamvr;
+struct Swap { int next{}, held{-1}, filled{-1}; }; // Three images each. The bridge's handles are below 100, SteamVR's from 100 on.
+static std::map<uint64_t, Swap> chains; static std::mutex chains_mutex; static std::atomic<int> wrong{}, writes_before{}, writes_after{}; static uint64_t made_bridge{1}, made_steamvr{100};
+static std::atomic<bool> wanted{}, stop{}; static std::atomic<uint64_t> to_bridge{};
+static XrSwapchain h(uint64_t v) { return (XrSwapchain)v; }
+template <int BASE> static XrResult XRAPI_PTR create(XrSession, const XrSwapchainCreateInfo*, XrSwapchain* o) { std::scoped_lock l{chains_mutex}; const auto n = BASE ? made_steamvr++ : made_bridge++; chains[n]; *o = h(n); return XR_SUCCESS; }
+template <int BASE> static uint64_t mine(XrSwapchain c) { const auto n = (uint64_t)c; if ((n >= 100) != (BASE != 0) || !chains.contains(n)) { ++wrong; } return n; }
+template <int BASE> static XrResult XRAPI_PTR destroy(XrSwapchain c) { std::scoped_lock l{chains_mutex}; chains.erase(mine<BASE>(c)); return XR_SUCCESS; }
+template <int BASE> static XrResult XRAPI_PTR images(XrSwapchain c, uint32_t cap, uint32_t* n, XrSwapchainImageBaseHeader* o) { std::scoped_lock l{chains_mutex}; const auto k = mine<BASE>(c); *n = 3; for (uint32_t i = 0; cap && i < 3; ++i) { ((XrSwapchainImageD3D12KHR*)o)[i].texture = (ID3D12Resource*)(k * 10 + i); } return XR_SUCCESS; }
+template <int BASE> static XrResult XRAPI_PTR acquire(XrSwapchain c, const XrSwapchainImageAcquireInfo*, uint32_t* i) { std::scoped_lock l{chains_mutex}; auto& s = chains[mine<BASE>(c)]; if (s.held >= 0) { ++wrong; } *i = s.held = s.next; s.next = (s.next + 1) % 3; return XR_SUCCESS; }
+template <int BASE> static XrResult XRAPI_PTR wait_image(XrSwapchain c, const XrSwapchainImageWaitInfo*) { std::scoped_lock l{chains_mutex}; wrong += chains[mine<BASE>(c)].held < 0; return XR_SUCCESS; }
+template <int BASE> static XrResult XRAPI_PTR release(XrSwapchain c, const XrSwapchainImageReleaseInfo*) { std::scoped_lock l{chains_mutex}; auto& s = chains[mine<BASE>(c)]; wrong += s.held < 0; s.filled = s.held; s.held = -1; return XR_SUCCESS; }
+static void check_layers(const XrFrameEndInfo* i, bool straight) {
+    std::scoped_lock l{chains_mutex};
+    for (uint32_t k = 0; k < i->layerCount; ++k) {
+        const auto good = [&](XrSwapchain c) { const auto n = (uint64_t)c; return (n >= 100) == straight && chains.contains(n) && chains[n].filled >= 0; };
+        if (i->layers[k]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) { const auto* p = (const XrCompositionLayerProjection*)i->layers[k]; for (uint32_t v = 0; v < p->viewCount; ++v) { wrong += !good(p->views[v].subImage.swapchain); const auto* d = (const XrCompositionLayerDepthInfoKHR*)p->views[v].next; wrong += d == nullptr || !good(d->subImage.swapchain); } }
+        else { wrong += !good(((const XrCompositionLayerQuad*)i->layers[k])->subImage.swapchain); }
+    }
+}
+}
+static void run_way() {
+    using namespace way; using uevr::headset_path::Path;
+    Path path; Path::Setup s;
+    s.bridged = {&create<0>, &destroy<0>, &images<0>, &acquire<0>, &wait_image<0>, &release<0>,
+        [](XrSession, const XrFrameWaitInfo*, XrFrameState* o) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); o->predictedDisplayTime = 1; o->predictedDisplayPeriod = 5'000'000; return XR_SUCCESS; },
+        [](XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; },
+        [](XrSession, const XrFrameEndInfo* i) { check_layers(i, false); ++to_bridge; return XR_SUCCESS; }};
+    s.straight = {&create<1>, &destroy<1>, &images<1>, &acquire<1>, &wait_image<1>, &release<1>,
+        [](XrSession, const XrFrameWaitInfo*, XrFrameState* o) { return steamvr.wait(o); }, [](XrSession, const XrFrameBeginInfo*) { return steamvr.begin(); },
+        [](XrSession, const XrFrameEndInfo* i) { check_layers(i, true); return steamvr.end(i, true); }};
+    s.wanted = [] { return wanted.load(); }; s.usable = [] { return true; };
+    s.before_write = [] { ++writes_before; }; s.after_write = [] { ++writes_after; };
+    s.image_size = sizeof(XrSwapchainImageD3D12KHR); s.image_type = XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR;
+    path.setup(s);
+    std::thread bridge{[&] { // Now and then it begins a frame while the next wait already runs, as the real one does.
+        std::mt19937 dice{7}; uint64_t answered{}; XrTime before{};
+        const auto wait = [&] { XrFrameState f{XR_TYPE_FRAME_STATE}; if (!path.bridge_wait(&f)) { steamvr.wait(&f); } else { ++answered; } EXPECT(f.predictedDisplayTime > before); before = f.predictedDisplayTime; };
+        const auto begin = [&] { if (!path.bridge_begin()) { steamvr.begin(); } };
+        const auto end = [&] { XrFrameEndInfo e{XR_TYPE_FRAME_END_INFO}; if (!path.bridge_end()) { steamvr.end(&e, false); path.bridge_ended(); } };
+        wait();
+        while (!stop) {
+            begin();
+            if (dice() % 2) { std::thread next{wait}; std::this_thread::sleep_for(std::chrono::microseconds(dice() % 3000)); end(); next.join(); }
+            else { std::this_thread::sleep_for(std::chrono::microseconds(dice() % 3000)); end(); wait(); }
+        }
+        EXPECT(answered > 100);
+    }};
+    std::array<XrSwapchain, 3> eyes{}; // Colour, depth, a menu that is drawn only now and then.
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    std::array<std::vector<XrSwapchainImageD3D12KHR>, 3> textures;
+    const auto make = [&](int i) {
+        EXPECT(path.create({}, &info, &eyes[i]) == XR_SUCCESS); uint32_t n{}; path.images(eyes[i], 0, &n, nullptr); EXPECT(n == 6);
+        textures[i].assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR}); EXPECT(path.images(eyes[i], n, &n, (XrSwapchainImageBaseHeader*)textures[i].data()) == XR_SUCCESS && n == 6);
+        for (int k = 0; k < 6; ++k) { EXPECT(((uint64_t)textures[i][k].texture >= 1000) == (k >= 3)); }
+    };
+    for (int i = 0; i < 3; ++i) { make(i); }
+    uint64_t frames[2]{}, held_up{}; double longest_change{}; bool was{};
+    for (int n = 0; n < 1600; ++n) {
+        if (n % 40 == 0) { wanted = !wanted; }
+        if (n == 805) { path.destroy(eyes[2]); make(2); }
+        XrFrameState f{XR_TYPE_FRAME_STATE}; const auto from = std::chrono::steady_clock::now();
+        path.wait_frame({}, nullptr, &f);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        const bool straight = path.straight(); ++frames[straight]; if (straight != was) { longest_change = std::max(longest_change, ms); was = straight; } else { held_up += ms > 40; }
+        path.begin_frame({}, nullptr);
+        for (int i = 0; i < 3; ++i) {
+            if (i == 2 && n % 40 < 10) { continue; }
+            uint32_t at{}; path.acquire(eyes[i], nullptr, &at); EXPECT((at >= 3) == straight); path.wait_image(eyes[i], nullptr); path.release(eyes[i], nullptr);
+        }
+        XrCompositionLayerDepthInfoKHR depth{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}; depth.subImage.swapchain = eyes[1];
+        XrCompositionLayerProjectionView v[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, &depth}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, &depth}}; for (auto& e : v) { e.subImage.swapchain = eyes[0]; }
+        XrCompositionLayerProjection p{XR_TYPE_COMPOSITION_LAYER_PROJECTION}; p.viewCount = 2; p.views = v;
+        XrCompositionLayerQuad q{XR_TYPE_COMPOSITION_LAYER_QUAD}; q.subImage.swapchain = eyes[2];
+        const XrCompositionLayerBaseHeader* layers[]{(XrCompositionLayerBaseHeader*)&p, (XrCompositionLayerBaseHeader*)&q};
+        XrFrameEndInfo e{XR_TYPE_FRAME_END_INFO}; e.layers = layers; e.layerCount = straight || (n % 40 >= 10 && n > 45) || n > 60 && n < 800 ? 2 : 1;
+        path.end_frame({}, &e);
+        EXPECT(v[0].subImage.swapchain == eyes[0] && depth.subImage.swapchain == eyes[1]);
+    }
+    wanted = false; { XrFrameState f{XR_TYPE_FRAME_STATE}; path.wait_frame({}, nullptr, &f); } stop = true; bridge.join();
+    EXPECT(steamvr.wrong == 0 && wrong == 0 && frames[0] > 500 && frames[1] > 500 && steamvr.shown_straight == frames[1] && to_bridge == frames[0] && writes_before == writes_after && held_up == 0);
+    std::printf("way past the bridge: %llu frames through it, %llu straight; %d calls SteamVR would refuse, %d on the wrong swapchain; longest change %.1f ms, %llu frames held up\n", frames[0], frames[1], steamvr.wrong, wrong.load(), longest_change, held_up);
+}
+
 // The crash protection for OFXR-Bridge, with this program in SteamVR's place. The card is held back by a gate, so every job is still open:
 // memory may be cleared at once if none of ITS jobs is, and never before the last of them is through.
 // Without the command list hooks (quad views off) nobody knows whose memory a job used, and every clearing waits for all.
@@ -682,6 +784,15 @@ static void run_guard(IDXGIAdapter* adapter, bool with_hooks) {
     for (int n = 0; n < 400; ++n) { EXPECT(write(n % 4)); hand_over(n % 4); }
     idle();
     std::printf("crash protection, ring of four, 400 jobs without a pause: waited %u times\n", guard.waits() - before);
+    // Frames past the bridge: SteamVR's job must not run before our writing is done, nor our next writing before its job.
+    ComPtr<ID3D12CommandQueue> ours; ComPtr<ID3D12Fence> writing, done;
+    HR(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&ours))); HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&writing))); HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)));
+    EXPECT(guard.known());
+    ours->Wait(writing.Get(), 1); guard.steamvrs_after_ours(ours.Get()); EXPECT(write(0)); hand_over(0); queue->Signal(done.Get(), 1);
+    guard.ours_after_steamvrs(ours.Get()); ours->Signal(done.Get(), 2);
+    Sleep(30); const bool too_early = done->GetCompletedValue() != 0; writing->Signal(1);
+    HR(done->SetEventOnCompletion(2, nullptr)); EXPECT(!too_early);
+    std::printf("crash protection, our pictures and SteamVR's jobs: %s\n", too_early ? "OUT OF ORDER" : "in order");
     if (with_hooks) { CommandListHooks::get().uninstall(); }
 }
 
@@ -934,6 +1045,7 @@ int main(int argc, char** argv) {
         first.Reset();
         if (plain && SUCCEEDED(plain->EnumWarpAdapter(IID_PPV_ARGS(&first)))) { run_paired(first.Get(), "software"); }
     }
+    if (argc > 1 && std::strcmp(argv[1], "way") == 0) { run_way(); std::printf("way past the bridge: %d failed\n", failures); return failures ? 1 : 0; }
     if (argc > 1 && std::strcmp(argv[1], "guard") == 0) { // Its own process: it hooks Direct3D for good. "guard top": with the command list hooks.
         ComPtr<IDXGIFactory6> plain; ComPtr<IDXGIAdapter1> first;
         if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&plain))) && SUCCEEDED(plain->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&first)))) { run_guard(first.Get(), argc > 2); } else { ++failures; }

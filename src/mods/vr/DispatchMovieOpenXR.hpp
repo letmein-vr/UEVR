@@ -1,6 +1,9 @@
 #pragma once
 #include "DispatchMoviePolicy.hpp"
 #include <openxr/openxr.h>
+#ifndef UEVR_DISPATCH_MOVIE_TEST
+#include "HeadsetPathCalls.hpp"
+#endif
 #include <optional>
 #include <span>
 #include <utility>

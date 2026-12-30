@@ -7,6 +7,7 @@
 #define XR_USE_GRAPHICS_API_D3D12
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#define UEVR_DISPATCH_MOVIE_TEST
 #include "mods/vr/DispatchMovieOpenXR.hpp"
 #include "DispatchMoviePolicyTests.hpp"
 #include "DispatchMovieD3D11Tests.hpp"

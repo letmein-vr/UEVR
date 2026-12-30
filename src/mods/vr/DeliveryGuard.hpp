@@ -59,6 +59,23 @@ public:
         m_lists[list] = allocator;
     }
 
+    // For frames that go straight to SteamVR (HeadsetPath.hpp): it still works on the bridge's queue, and we write on ours.
+    bool known() const { return m_delivery.load(std::memory_order_acquire) != nullptr; }
+    void ours_after_steamvrs(ID3D12CommandQueue* ours) { // Before we write into an image it may still be reading.
+        const auto value = m_value.load(std::memory_order_acquire);
+        if (value != 0 && ours != nullptr && ours != m_delivery.load() && m_fence->GetCompletedValue() < value) { ours->Wait(m_fence.Get(), value); }
+    }
+    void steamvrs_after_ours(ID3D12CommandQueue* ours) { // Our writing is handed over. Signalled first, so nothing can wait for ever.
+        auto* const delivery = m_delivery.load(std::memory_order_acquire);
+        if (delivery == nullptr || ours == nullptr || ours == delivery) { return; }
+        std::scoped_lock _{m_ours_mutex};
+        if (m_ours == nullptr) {
+            d3d12::ComPtr<ID3D12Device> device{};
+            if (FAILED(ours->GetDevice(IID_PPV_ARGS(&device))) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_ours)))) { spdlog::error("[DeliveryGuard] No fence for our own pictures"); return; }
+        }
+        if (SUCCEEDED(ours->Signal(m_ours.Get(), m_ours_value + 1))) { delivery->Wait(m_ours.Get(), ++m_ours_value); }
+    }
+
     void test_as_steamvr(uintptr_t begin, uintptr_t end) { m_test_begin = begin; m_test_end = end; } // Tests: the module that plays SteamVR.
     uint32_t waits() const { return m_waited.load(); }
 
@@ -169,7 +186,9 @@ private:
         spdlog::info("[DeliveryGuard] {} jobs of SteamVR; put in order {}, waited for {} ({:.1f} ms in all, longest {} us, gave up {}); {} waits not needed, {} lists unknown", m_value.load(), m_ordered.load(), m_waited.load(), m_waited_us.load() / 1000.0, m_longest.load(), m_gave_up.load(), m_spared.load(), m_unknown.load());
     }
 
-    std::mutex m_mutex{};
+    std::mutex m_mutex{}, m_ours_mutex{};
+    d3d12::ComPtr<ID3D12Fence> m_ours{};
+    UINT64 m_ours_value{};
     bool m_failed{};
     std::atomic<ID3D12CommandQueue*> m_delivery{};
     std::array<std::atomic<ID3D12CommandQueue*>, 16> m_others{};
