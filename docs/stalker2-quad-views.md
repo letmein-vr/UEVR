@@ -8,6 +8,8 @@ What the branch `stalker2-quad-views` adds to `letmein-vr/UEVR` (`merge-ue57-202
 2. This branch needs two changes to UESDK on top of `letmein-vr/UESDK` `7375ab4e` (object checks without a system call for each field, and the gameplay statics class found once). The submodule points to `optimumbox/UESDK`, branch `stalker2-quad-views`, which is `7375ab4e` with these two and nothing else. Without access to it, take `7375ab4e` and run `git apply ../../../patches/UESDK-stalker2-quad-views.patch` inside the submodule. No quad view code lies in UESDK.
 3. `cmake -B build -A x64`, then `cmake --build build --config Release --target uevr`. The DLL is `build/bin/uevr/UEVRBackend.dll`.
 
+**Ship `dxcompiler.dll` beside `UEVRBackend.dll`** (1.8.2502 or newer, for example from the Windows SDK 10.0.26100, `bin\10.0.26100.0\x64`). The two-view shaders are made with it while the game runs. Without it each shared draw is given to the card twice; the log then says `Two views per draw: off`. The version of the 2020 SDK (10.0.19041) crashes on the game's shaders. `dxil.dll` is not needed.
+
 The compiled shaders are in the repository. After a change to a `.hlsl` or `.fx` file run `src/mods/vr/shaders/compile_shaders.bat`.
 
 ## How a frame with quad views is made
