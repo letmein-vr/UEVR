@@ -10,6 +10,7 @@
 #include <atomic>
 #include <mutex>
 
+#include "DeliveryGuard.hpp"
 #include "GpuProfiler.hpp"
 #include "InnerSkip.hpp"
 #include "PairedDraws.hpp"
@@ -144,6 +145,7 @@ private:
     }
 
     static HRESULT WINAPI reset(List* list, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
+        uevr::delivery_guard::Guard::get().on_list_reset(list, a);
         get().m_paired.on_reset(list, p);
         const auto result = ((decltype(&reset))hook_of(list).original[RESET])(list, a, p);
         if (SUCCEEDED(result)) { GpuProfiler::get().on_reset(list, p); }

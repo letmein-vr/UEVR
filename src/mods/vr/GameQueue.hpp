@@ -138,7 +138,7 @@ private:
         auto& guard = uevr::delivery_guard::Guard::get();
         guard.before_execute(queue);
         self.m_original(queue, count, lists);
-        guard.after_execute(queue);
+        guard.after_execute(queue, count, lists);
     }
 
     void note(ID3D12CommandQueue* queue, UINT count) {

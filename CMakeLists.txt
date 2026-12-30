@@ -691,6 +691,7 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 		d3d12
 		dxgi
 		d3dcompiler
+		spdlog
 	)
 
 	add_test(NAME quad-views-d3d12-tests COMMAND quad-views-d3d12-tests composite)
@@ -2003,6 +2004,8 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/Borderlands4Slate.hpp"
 	"src/mods/vr/BreathedgeInventoryPolicy.hpp"
 	"src/mods/vr/BridgeCamera.hpp"
+	"src/mods/vr/BridgeGuides.hpp"
+	"src/mods/vr/BridgeState.hpp"
 	"src/mods/vr/CVarDiagnostics.hpp"
 	"src/mods/vr/CVarExistingPriority.hpp"
 	"src/mods/vr/CVarManager.hpp"
@@ -2012,8 +2015,10 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/CompatibilityPolicy.hpp"
 	"src/mods/vr/ControllerTouchBindings.hpp"
 	"src/mods/vr/CpuTimes.hpp"
+	"src/mods/vr/CrashRecord.hpp"
 	"src/mods/vr/D3D11Component.hpp"
 	"src/mods/vr/D3D12Component.hpp"
+	"src/mods/vr/DeliveryGuard.hpp"
 	"src/mods/vr/DesktopSpectator.hpp"
 	"src/mods/vr/DispatchMovie.hpp"
 	"src/mods/vr/DispatchMovieD3D11.hpp"
@@ -2031,6 +2036,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/DxilCameraPatch.hpp"
 	"src/mods/vr/DxilMaterialPatch.hpp"
 	"src/mods/vr/DxilViewPatch.hpp"
+	"src/mods/vr/EmptyFrameGuard.hpp"
 	"src/mods/vr/EyeGaze.hpp"
 	"src/mods/vr/FFakeStereoRenderingHook.hpp"
 	"src/mods/vr/FinchAimPose.hpp"
@@ -2038,6 +2044,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/FrameArrival.hpp"
 	"src/mods/vr/FrameArrivalWatch.hpp"
 	"src/mods/vr/FrameLock.hpp"
+	"src/mods/vr/FrameParts.hpp"
 	"src/mods/vr/FrameWarp.hpp"
 	"src/mods/vr/FsrInput.hpp"
 	"src/mods/vr/GalacticRacerBink.hpp"
@@ -2142,6 +2149,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/StupidNeverDiesUI.hpp"
 	"src/mods/vr/Subnautica2BetaRenderTarget.hpp"
 	"src/mods/vr/Subnautica2BetaSlate.hpp"
+	"src/mods/vr/ThreadTimes.hpp"
 	"src/mods/vr/UE426RendererExtent.hpp"
 	"src/mods/vr/UE521ViewExtension.hpp"
 	"src/mods/vr/UE521ViewExtensionCode.hpp"

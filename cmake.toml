@@ -247,7 +247,7 @@ type = "executable"
 sources = ["tests/QuadViewsD3D12Tests.cpp"]
 include-directories = ["src/"]
 compile-features = ["cxx_std_23"]
-link-libraries = ["d3d12", "dxgi", "d3dcompiler"]
+link-libraries = ["d3d12", "dxgi", "d3dcompiler", "spdlog"]
 cmake-after = """
 add_test(NAME quad-views-d3d12-tests COMMAND quad-views-d3d12-tests composite)
 add_test(NAME quad-views-d3d12-warp-tests COMMAND quad-views-d3d12-tests warp)

@@ -4,6 +4,10 @@
 //  - SteamVR clears the memory of a command list that still has to run,
 //  - the bridge copies into an image on UEVR's queue while SteamVR's job for it is open on the other queue.
 // Windows' checker names both, only with the real SteamVR. Here the first waits for the card, and the second is put in order on the card.
+// The wait is for the very jobs that were written into the memory being cleared, not for all of SteamVR's: waiting for all took 5.7 of
+// 10 s with generation off, and 36 of 90 pictures arrived. Whose memory a job used is known from the list's own Reset, which
+// CommandListHooks.hpp tells us of (there with quad views). A list that was not seen there counts for every memory, as all did before. (A first try went by the order of the calls on a thread. With two lists written before either
+// was handed over it lost the second, whose memory was then cleared too early, and the card hung again.)
 #include <windows.h>
 #include <d3d12.h>
 #include <intrin.h>
@@ -15,6 +19,7 @@
 #include <chrono>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 
 #include "d3d12/ComPtr.hpp"
 
@@ -31,15 +36,31 @@ public:
         queue->Wait(m_fence.Get(), value); // Signalled before it was published, so nothing can wait for ever.
         ++m_ordered;
     }
-    void after_execute(ID3D12CommandQueue* queue) {
+    void after_execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
         if (queue != m_delivery.load(std::memory_order_acquire)) {
             if (m_delivery.load(std::memory_order_acquire) != nullptr || !is_delivery(queue) || !start(queue)) { return; }
         }
         std::scoped_lock _{m_mutex};
         const auto next = m_value.load(std::memory_order_relaxed) + 1;
-        if (SUCCEEDED(queue->Signal(m_fence.Get(), next))) { m_value.store(next, std::memory_order_release); }
+        if (SUCCEEDED(queue->Signal(m_fence.Get(), next))) {
+            m_value.store(next, std::memory_order_release);
+            for (UINT i = 0; i < count; ++i) {
+                // Known for one time only: the address may belong to another list later, and a list handed over twice is then an unknown one.
+                if (const auto it = m_lists.find(lists[i]); it != m_lists.end()) { m_last_job[it->second] = next; m_lists.erase(it); } else { m_unknown_job = next; ++m_unknown; }
+            }
+        }
         tell();
     }
+
+    // Every list of the game comes by here too. SteamVR's are known by their memory, which it cleared before.
+    void on_list_reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator) {
+        if (!is_steamvrs(allocator)) { return; }
+        std::scoped_lock _{m_mutex};
+        m_lists[list] = allocator;
+    }
+
+    void test_as_steamvr(uintptr_t begin, uintptr_t end) { m_test_begin = begin; m_test_end = end; } // Tests: the module that plays SteamVR.
+    uint32_t waits() const { return m_waited.load(); }
 
 private:
     using Reset = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandAllocator*);
@@ -66,10 +87,11 @@ private:
         d3d12::ComPtr<ID3D12CommandAllocator> sample{};
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence))) ||
             FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&sample)))) { spdlog::error("[DeliveryGuard] Could not be set up"); return false; }
-        const auto steamvr = (uintptr_t)GetModuleHandleW(L"vrclient_x64.dll");
-        if (steamvr != 0) {
+        if (const auto steamvr = (uintptr_t)GetModuleHandleW(L"vrclient_x64.dll"); steamvr != 0) {
             const auto* const nt = (const IMAGE_NT_HEADERS*)(steamvr + ((const IMAGE_DOS_HEADER*)steamvr)->e_lfanew);
             m_steamvr = steamvr; m_steamvr_end = steamvr + nt->OptionalHeader.SizeOfImage;
+        } else { m_steamvr = m_test_begin; m_steamvr_end = m_test_end; }
+        if (m_steamvr != 0) {
             auto** const slot = &(*(void***)sample.Get())[RESET];
             DWORD old{};
             if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) {
@@ -86,16 +108,37 @@ private:
     static HRESULT STDMETHODCALLTYPE on_reset(ID3D12CommandAllocator* allocator) {
         const auto from = (uintptr_t)_ReturnAddress();
         auto& self = get();
-        if (from >= self.m_steamvr && from < self.m_steamvr_end) { self.wait_for_card(); }
+        if (from >= self.m_steamvr && from < self.m_steamvr_end) { self.wait_for_card(allocator); }
         return self.m_reset(allocator);
     }
-    void wait_for_card() {
-        const auto value = m_value.load(std::memory_order_acquire);
+    bool is_steamvrs(ID3D12CommandAllocator* allocator) const {
+        const auto n = std::min<size_t>(m_memories.load(std::memory_order_acquire), m_memory.size());
+        for (size_t i = 0; i < n; ++i) { if (m_memory[i].load(std::memory_order_relaxed) == allocator) { return true; } }
+        return false;
+    }
+    void wait_for_card(ID3D12CommandAllocator* allocator) {
+        if (!is_steamvrs(allocator)) { // One too many is not noted: its lists stay unknown ones.
+            std::scoped_lock _{m_mutex};
+            if (const auto n = m_memories.load(); n < m_memory.size()) { m_memory[n].store(allocator, std::memory_order_relaxed); m_memories.store(n + 1, std::memory_order_release); }
+        }
+        auto value = m_value.load(std::memory_order_acquire);
+        if (value != 0) {
+            std::scoped_lock _{m_mutex};
+            const auto it = m_last_job.find(allocator);
+            const auto own = it != m_last_job.end() ? it->second : 0;
+            const auto needed = own > m_unknown_job ? own : m_unknown_job;
+            m_spared += m_fence->GetCompletedValue() < value && m_fence->GetCompletedValue() >= needed;
+            value = needed;
+        }
         if (value == 0 || m_fence->GetCompletedValue() >= value || (part() & 2) == 0) { return; }
         static thread_local const HANDLE s_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         const auto begun = std::chrono::steady_clock::now();
         if (s_event == nullptr || FAILED(m_fence->SetEventOnCompletion(value, s_event))) { return; }
-        if (WaitForSingleObject(s_event, 100) != WAIT_OBJECT_0) { ++m_gave_up; }
+        // The event may still get the signal of an earlier wait that gave up: only the fence says that it is done.
+        while (m_fence->GetCompletedValue() < value) {
+            const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count();
+            if (spent >= 100 || WaitForSingleObject(s_event, DWORD(100 - spent)) != WAIT_OBJECT_0) { ++m_gave_up; break; }
+        }
         const auto us = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begun).count();
         ++m_waited; m_waited_us += us;
         for (auto old = m_longest.load(); old < us && !m_longest.compare_exchange_weak(old, us);) {}
@@ -123,7 +166,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         if (now < m_next_tell) { return; }
         m_next_tell = now + std::chrono::seconds(m_told++ < 5 ? 2 : 10);
-        spdlog::info("[DeliveryGuard] {} jobs of SteamVR; put in order {}, waited for {} ({:.1f} ms in all, longest {} us, gave up {})", m_value.load(), m_ordered.load(), m_waited.load(), m_waited_us.load() / 1000.0, m_longest.load(), m_gave_up.load());
+        spdlog::info("[DeliveryGuard] {} jobs of SteamVR; put in order {}, waited for {} ({:.1f} ms in all, longest {} us, gave up {}); {} waits not needed, {} lists unknown", m_value.load(), m_ordered.load(), m_waited.load(), m_waited_us.load() / 1000.0, m_longest.load(), m_gave_up.load(), m_spared.load(), m_unknown.load());
     }
 
     std::mutex m_mutex{};
@@ -134,7 +177,13 @@ private:
     d3d12::ComPtr<ID3D12Fence> m_fence{};
     std::atomic<UINT64> m_value{};
     Reset m_reset{};
-    uintptr_t m_steamvr{}, m_steamvr_end{};
+    uintptr_t m_steamvr{}, m_steamvr_end{}, m_test_begin{}, m_test_end{};
+    std::unordered_map<const void*, ID3D12CommandAllocator*> m_lists{}; // Written, not handed over yet: the memory each one lies in.
+    std::unordered_map<ID3D12CommandAllocator*, UINT64> m_last_job{};
+    std::array<std::atomic<ID3D12CommandAllocator*>, 128> m_memory{};
+    std::atomic<size_t> m_memories{};
+    UINT64 m_unknown_job{};
+    std::atomic<uint32_t> m_spared{}, m_unknown{};
     std::atomic<uint32_t> m_ordered{}, m_waited{}, m_longest{}, m_gave_up{};
     std::atomic<uint64_t> m_waited_us{};
     std::chrono::steady_clock::time_point m_next_tell{};

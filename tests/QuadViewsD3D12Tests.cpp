@@ -18,6 +18,8 @@
 
 #include "mods/vr/QuadViewCompositor.hpp"
 #include "mods/vr/CommandListHooks.hpp"
+#include "mods/vr/DeliveryGuard.hpp"
+#pragma comment(lib, "dxguid.lib") // The names of queues.
 #include <d3dcompiler.h>
 #include <DirectXPackedVector.h>
 
@@ -619,6 +621,70 @@ static void run_counters(IDXGIAdapter* adapter) {
 // Depth, main and sky pass of four views: once drawn view by view, once with the inner views paired, once with all four in
 // one group. Every texel must match
 // to the bit. The main pass draws only where depth is exactly equal, as the engine does for cut-out materials.
+// The crash protection for OFXR-Bridge, with this program in SteamVR's place. The card is held back by a gate, so every job is still open:
+// memory may be cleared at once if none of ITS jobs is, and never before the last of them is through.
+// Without the command list hooks (quad views off) nobody knows whose memory a job used, and every clearing waits for all.
+static void run_guard(IDXGIAdapter* adapter, bool with_hooks) {
+    ComPtr<ID3D12Device> device;
+    HR(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+    auto& guard = uevr::delivery_guard::Guard::get();
+    const auto self = (uintptr_t)GetModuleHandleW(nullptr);
+    guard.test_as_steamvr(self, self + ((const IMAGE_NT_HEADERS*)(self + ((const IMAGE_DOS_HEADER*)self)->e_lfanew))->OptionalHeader.SizeOfImage);
+    const D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ComPtr<ID3D12CommandQueue> queue;
+    HR(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)));
+    queue->SetName(L"OFXR real OpenXR delivery only");
+    ComPtr<ID3D12Fence> gate;
+    HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+    UINT64 closed{};
+    std::array<ComPtr<ID3D12CommandAllocator>, 4> memory;
+    std::array<ComPtr<ID3D12GraphicsCommandList>, 4> lists;
+    for (size_t i = 0; i < 4; ++i) {
+        HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&memory[i])));
+        HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, memory[i].Get(), nullptr, IID_PPV_ARGS(&lists[i])));
+        HR(lists[i]->Close());
+    }
+    const auto hand_over = [&](size_t i) { ID3D12CommandList* l[]{lists[i].Get()}; guard.before_execute(queue.Get()); queue->ExecuteCommandLists(1, l); guard.after_execute(queue.Get(), 1, l); };
+    const auto write = [&](size_t i) { const bool ok = SUCCEEDED(memory[i]->Reset()) && SUCCEEDED(lists[i]->Reset(memory[i].Get(), nullptr)) && SUCCEEDED(lists[i]->Close()); return ok; };
+    const auto shut = [&] { queue->Wait(gate.Get(), ++closed); };
+    const auto open = [&] { gate->Signal(closed); };
+    const auto idle = [&] { ComPtr<ID3D12Fence> f; device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)); queue->Signal(f.Get(), 1); f->SetEventOnCompletion(1, nullptr); };
+    // How long clearing takes while the gate opens after 40 ms by itself.
+    const auto clear_ms = [&](size_t i) {
+        std::thread opener{[&] { Sleep(40); open(); }};
+        const auto begun = std::chrono::steady_clock::now();
+        EXPECT(write(i));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count();
+        opener.join(); return ms;
+    };
+    hand_over(0); idle(); // The first job turns the guard on.
+    // Taken out and put in again, as UEVR does when it hooks the game anew.
+    if (with_hooks) { EXPECT(CommandListHooks::get().install(device.Get())); CommandListHooks::get().uninstall(); EXPECT(CommandListHooks::get().install(device.Get())); }
+    for (size_t i = 0; i < 4; ++i) { EXPECT(write(i)); hand_over(i); idle(); }
+    // Another memory's job is open: no wait.
+    EXPECT(write(0)); shut(); hand_over(0);
+    const double other = clear_ms(1); EXPECT(with_hooks ? other < 20 : other > 30); idle();
+    // Its own is open: until it is through.
+    hand_over(1); EXPECT(write(0)); shut(); hand_over(0);
+    const double own = clear_ms(0); EXPECT(own > 30); hand_over(0); idle();
+    // Two written before either is handed over, a third cleared in between: what the first try lost.
+    EXPECT(write(1)); EXPECT(write(2)); shut(); hand_over(1); EXPECT(write(3)); hand_over(2);
+    const double second = clear_ms(2); EXPECT(second > 30); hand_over(2); hand_over(3); idle();
+    // Written on one thread, handed over by another.
+    EXPECT(write(1)); shut(); std::thread{[&] { hand_over(1); }}.join();
+    const double threads = clear_ms(1); EXPECT(threads > 30); hand_over(1); idle();
+    // The same list twice: the second time nobody said whose memory it is, so all wait.
+    EXPECT(write(1)); hand_over(1); shut(); hand_over(1);
+    const double twice = clear_ms(1); EXPECT(twice > 30); idle();
+    std::printf("crash protection%s: %.1f ms with another memory's job open; %.1f its own, %.1f second of two, %.1f two threads, %.1f handed over twice\n", with_hooks ? "" : ", quad views off", other, own, second, threads, twice);
+    // A ring of four as it is used, the card a little behind: hardly any wait is left.
+    const auto before = guard.waits();
+    for (int n = 0; n < 400; ++n) { EXPECT(write(n % 4)); hand_over(n % 4); }
+    idle();
+    std::printf("crash protection, ring of four, 400 jobs without a pause: waited %u times\n", guard.waits() - before);
+    if (with_hooks) { CommandListHooks::get().uninstall(); }
+}
+
 static void run_paired(IDXGIAdapter* adapter, const char* name) {
     static const char source[] = R"(
 cbuffer View : register(CAMERA) { row_major float4x4 m; };
@@ -867,6 +933,12 @@ int main(int argc, char** argv) {
         if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&plain))) && SUCCEEDED(plain->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&first)))) { run_counters(first.Get()); run_paired(first.Get(), "graphics card"); }
         first.Reset();
         if (plain && SUCCEEDED(plain->EnumWarpAdapter(IID_PPV_ARGS(&first)))) { run_paired(first.Get(), "software"); }
+    }
+    if (argc > 1 && std::strcmp(argv[1], "guard") == 0) { // Its own process: it hooks Direct3D for good. "guard top": with the command list hooks.
+        ComPtr<IDXGIFactory6> plain; ComPtr<IDXGIAdapter1> first;
+        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&plain))) && SUCCEEDED(plain->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&first)))) { run_guard(first.Get(), argc > 2); } else { ++failures; }
+        std::printf("crash protection: %d failed\n", failures);
+        return failures ? 1 : 0;
     }
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) { debug->EnableDebugLayer(); }
     ComPtr<IDXGIFactory6> factory;
