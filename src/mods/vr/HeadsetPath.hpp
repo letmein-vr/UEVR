@@ -49,7 +49,8 @@ public:
     // `before_write` / `after_write`: put our writing into an image in order with SteamVR's reading of it, on the card.
     struct Setup {
         Calls bridged{}, straight{};
-        std::function<bool()> wanted{}, usable{};
+        std::function<bool()> allowed{}, wanted{}, usable{};
+        std::function<void(double waited_ms, double period_ms)> waited{}; // After each wait for a frame, whichever way.
         std::function<void()> before_write{}, after_write{};
         size_t image_size{};
         XrStructureType image_type{};
@@ -61,6 +62,8 @@ public:
     }
     bool on() const { return m_on; }
     bool straight() const { return m_straight; }
+    bool possible() const { return m_on && !m_broken && (!m_.allowed || m_.allowed()) && m_.usable(); }
+    uint64_t knocks() const { return m_knocks; }
 
     // ---- What UEVR calls.
     XrResult create(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain* out) {
@@ -138,7 +141,12 @@ public:
     XrResult wait_frame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
         choose();
         const bool straight = m_frame_straight;
+        const auto from = Clock::now();
         const auto result = straight ? m_.straight.wait(session, info, state) : m_.bridged.wait(session, info, state);
+        if (XR_SUCCEEDED(result) && m_.waited) {
+            // The bridge calls two steps one while it generates: the step SteamVR told last counts.
+            m_.waited(std::chrono::duration<double, std::milli>(Clock::now() - from).count(), double(std::clamp<int64_t>(m_period, 2'000'000, 50'000'000)) / 1e6);
+        }
         std::scoped_lock _{m_mutex};
         if (XR_SUCCEEDED(result)) {
             m_open = true;
@@ -152,6 +160,7 @@ public:
     XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         const auto result = !m_frame_straight ? m_.bridged.end(session, info) : end_straight(session, info);
         if (XR_SUCCEEDED(result)) { std::scoped_lock _{m_mutex}; m_open = false; }
+        if (XR_SUCCEEDED(result) && m_frame_straight) { knock(session); }
         return result;
     }
     // The session ends or is gone: begin anew through the bridge, which has to bring up the next one.
@@ -197,7 +206,7 @@ public:
         m_changed.notify_all();
         return !real;
     }
-    bool bridge_end() { std::scoped_lock _{m_mutex}; if (m_begun != ANSWERED) { return false; } m_begun = NONE; return true; }
+    bool bridge_end() { if (s_knocking) { return true; } std::scoped_lock _{m_mutex}; if (m_begun != ANSWERED) { return false; } m_begun = NONE; return true; }
     void bridge_ended() { std::scoped_lock _{m_mutex}; m_begun = NONE; m_changed.notify_all(); }
 
 private:
@@ -216,9 +225,26 @@ private:
         return it != m_chains.end() && it->second.filled ? it->second.twin : XR_NULL_HANDLE;
     }
 
+    // The bridge says "the game runs" and takes over what is switched in its menu only when the game ends a frame. While none comes by, it gets the
+    // end of one that is none, three times a second: it does both and then refuses it. On the thread that ends the frames, as it remembers threads.
+    void knock(XrSession session) {
+        const auto now = Clock::now();
+        if (now < m_next_knock) { return; }
+        m_next_knock = now + std::chrono::milliseconds(300);
+        XrFrameEndInfo none{};
+        none.type = XR_TYPE_UNKNOWN;
+        none.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        s_knocking = true; // Should it pass it on all the same, SteamVR does not get to see it.
+        const auto result = m_.bridged.end(session, &none);
+        s_knocking = false;
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
+        m_longest_knock = (std::max)(m_longest_knock, ms);
+        if (m_knocks++ == 0 || m_knocks % 200 == 0) { spdlog::info("[HeadsetPath] The bridge was told {} times that the game runs; answer {}, longest {:.2f} ms", m_knocks, (int)result, m_longest_knock); }
+    }
+
     // Before a frame of the game: which way it goes.
     void choose() {
-        const bool want = m_on && !m_broken && m_.wanted() && m_.usable();
+        const bool want = possible() && m_.wanted();
         std::unique_lock lock{m_mutex};
         if (m_open || m_held != 0) { m_late += want != m_frame_straight; if (m_late == 100) { spdlog::warn("[HeadsetPath] The way can not change: a frame or an image is always open ({}, {})", m_open, m_held); } return; }
         if (want == m_straight && want == m_frame_straight) { return; }
@@ -303,7 +329,10 @@ private:
     bool m_open{};                        // The game waited for a frame and has not ended it.
     std::deque<bool> m_waits{};           // The bridge's, not begun yet: true = SteamVR's own.
     Begun m_begun{NONE};
-    Clock::time_point m_not_before{}, m_next_answer{}, m_time_at{};
+    Clock::time_point m_not_before{}, m_next_answer{}, m_time_at{}, m_next_knock{};
+    uint64_t m_knocks{};
+    double m_longest_knock{};
+    static inline thread_local bool s_knocking{};
     XrTime m_time{}, m_answered{};
     XrDuration m_period{11'111'111};
 };

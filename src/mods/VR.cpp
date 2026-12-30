@@ -3749,7 +3749,9 @@ std::optional<std::string> VR::initialize_openxr() {
     if (g_framework->is_dx12()) {
         using Bridge = uevr::quad_views::BridgeState;
         using Delivery = uevr::delivery_guard::Guard;
-        straight.wanted = [this] { return m_bridge_straight->value() && Bridge::get().state() == Bridge::OFF; };
+        straight.allowed = [this] { return m_bridge_straight->value(); };
+        straight.wanted = [] { return Bridge::get().state() == Bridge::OFF; };
+        straight.waited = [](double waited_ms, double period_ms) { Bridge::get().waited(waited_ms, period_ms); };
         straight.usable = [] { return Delivery::get().known(); };
         straight.before_write = [] { Delivery::get().ours_after_steamvrs(g_framework->get_d3d12_hook()->get_command_queue()); };
         straight.after_write = [] { Delivery::get().steamvrs_after_ours(g_framework->get_d3d12_hook()->get_command_queue()); };
@@ -9991,7 +9993,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_quad_edge_rr->draw("Quad Views: Ray Reconstruction Outside the Sharp Area");
                 ImGui::TextWrapped("The sharp area keeps the level set in the game, DLAA or native FSR for example. If the game's level is lower than this one, everything uses the game's. Ray Reconstruction is DLSS only.");
                 m_quad_split->draw("Quad Views: Frame Generation at Drawn Size (OFXR-Bridge)");
-                m_bridge_straight->draw("OFXR-Bridge: Straight to SteamVR While Frame Generation Is Off");
+                m_bridge_straight->draw("OFXR-Bridge: Straight to SteamVR While Nothing Is Generated (Off, or Auto at 1x)");
                 m_quad_fast_dlss->draw("Quad Views: Faster DLSS Outside the Sharp Area");
                 m_quad_fast_dlss_all->draw("Quad Views: Faster DLSS Everywhere");
                 ImGui::TextWrapped("Uses NVIDIA's older and faster DLSS model. Everywhere is faster still, but the sharp area gets a little softer.");

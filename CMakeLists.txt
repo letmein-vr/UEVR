@@ -1998,6 +1998,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/AFWEdgeDepth.hpp"
 	"src/mods/vr/AFWObjectMotion.hpp"
 	"src/mods/vr/AFWRecorder.hpp"
+	"src/mods/vr/AutoStraight.hpp"
 	"src/mods/vr/B1RendererEntry.hpp"
 	"src/mods/vr/BodycamTextureLayout.hpp"
 	"src/mods/vr/Borderlands4HudPanels.hpp"

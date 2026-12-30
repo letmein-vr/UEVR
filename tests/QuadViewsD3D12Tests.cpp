@@ -25,6 +25,7 @@
 #include "mods/vr/DeliveryGuard.hpp"
 #include "mods/vr/HeadsetPath.hpp"
 #include "mods/vr/BusyWatch.hpp"
+#include "mods/vr/AutoStraight.hpp"
 #pragma comment(lib, "dxguid.lib") // The names of queues.
 #include <d3dcompiler.h>
 #include <DirectXPackedVector.h>
@@ -661,13 +662,45 @@ static void check_layers(const XrFrameEndInfo* i, bool straight) {
     }
 }
 }
+// Auto with 1x: a game that needs `work_ms` a frame, on a headset of 11.1 ms, for `seconds`. Straight it is shown at the next step it is ready for.
+static void run_auto() {
+    using uevr::quad_views::AutoStraight;
+    constexpr double STEP = 11.1111;
+    struct Game {
+        AutoStraight rate{}; double now{}; int turns{};
+        double play(double seconds, double work_ms, double shaky = 0.0) { // Returns the share of the time spent straight.
+            std::mt19937 dice{3}; double straight{}; const double until = now + seconds;
+            while (now < until) {
+                const double work = work_ms + shaky * double(dice() % 1000) / 1000.0, grid = rate.straight() ? STEP : STEP * 2.0;
+                const double took = std::max(grid, rate.straight() ? work : std::ceil(work / STEP) * STEP);
+                now += took / 1000.0; straight += rate.straight() ? took / 1000.0 : 0.0;
+                turns += rate.frame(now, took - work, STEP);
+            }
+            return straight / seconds;
+        }
+    };
+    Game easy; const double a = easy.play(60, 8.0, 1.5); EXPECT(a > 0.999 && easy.turns == 0);                                  // Holds 90: never a generated frame.
+    Game hard; const double b = hard.play(60, 15.0, 2.0); EXPECT(b < 0.05 && hard.turns == 1);                                  // Can not: generates, and stays with it.
+    Game town; town.play(20, 8.0); town.play(20, 15.0); EXPECT(!town.rate.straight()); const double c = town.play(20, 8.0); EXPECT(c > 0.85 && town.rate.straight() && town.turns == 2); // There and back within 3 s.
+    Game loads; loads.play(5, 8.0); for (int i = 0; i < 20; ++i) { loads.now += 0.4; loads.turns += loads.rate.frame(loads.now, 0.0, STEP); } loads.play(5, 8.0); EXPECT(loads.turns == 0); // Loading is no reason.
+    // It looks as if it had room but never holds: tried less and less often.
+    Game lies; int tries{}; double held{};
+    while (lies.now < 200) { const bool s = lies.rate.straight(); const double took = s ? 14.0 : 22.2222; lies.now += took / 1000.0; held += s ? took / 1000.0 : 0.0; if (lies.rate.frame(lies.now, s ? 0.0 : 14.0, STEP) && lies.rate.straight()) { ++tries; } }
+    EXPECT(tries >= 5 && tries <= 10 && held < 25.0);
+    std::printf("way past the bridge, Auto: straight %.0f%% of the time at 90, %.1f%% when too slow, back %.1f s after it got easy, %d tries in 200 s when it can not\n", a * 100, b * 100, (1 - c) * 20, tries);
+}
+
 static void run_way() {
+    run_auto();
     using namespace way; using uevr::headset_path::Path;
     Path path; Path::Setup s;
     s.bridged = {&create<0>, &destroy<0>, &images<0>, &acquire<0>, &wait_image<0>, &release<0>,
         [](XrSession, const XrFrameWaitInfo*, XrFrameState* o) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); o->predictedDisplayTime = 1; o->predictedDisplayPeriod = 5'000'000; return XR_SUCCESS; },
         [](XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; },
-        [](XrSession, const XrFrameEndInfo* i) { check_layers(i, false); ++to_bridge; return XR_SUCCESS; }};
+        [&](XrSession, const XrFrameEndInfo* i) {
+            if (i->type != XR_TYPE_FRAME_END_INFO) { EXPECT(path.straight() && i->layerCount == 0 && path.bridge_end()); return XR_ERROR_VALIDATION_FAILURE; } // Never on to SteamVR.
+            check_layers(i, false); ++to_bridge; return XR_SUCCESS;
+        }};
     s.straight = {&create<1>, &destroy<1>, &images<1>, &acquire<1>, &wait_image<1>, &release<1>,
         [](XrSession, const XrFrameWaitInfo*, XrFrameState* o) { return steamvr.wait(o); }, [](XrSession, const XrFrameBeginInfo*) { return steamvr.begin(); },
         [](XrSession, const XrFrameEndInfo* i) { check_layers(i, true); return steamvr.end(i, true); }};
@@ -720,7 +753,7 @@ static void run_way() {
         EXPECT(v[0].subImage.swapchain == eyes[0] && depth.subImage.swapchain == eyes[1]);
     }
     wanted = false; { XrFrameState f{XR_TYPE_FRAME_STATE}; path.wait_frame({}, nullptr, &f); } stop = true; bridge.join();
-    EXPECT(steamvr.wrong == 0 && wrong == 0 && frames[0] > 500 && frames[1] > 500 && steamvr.shown_straight == frames[1] && to_bridge == frames[0] && writes_before == writes_after && held_up == 0);
+    EXPECT(path.knocks() >= 5 && path.knocks() <= 40 && steamvr.wrong == 0 && wrong == 0 && frames[0] > 500 && frames[1] > 500 && steamvr.shown_straight == frames[1] && to_bridge == frames[0] && writes_before == writes_after && held_up == 0);
     std::printf("way past the bridge: %llu frames through it, %llu straight; %d calls SteamVR would refuse, %d on the wrong swapchain; longest change %.1f ms, %llu frames held up\n", frames[0], frames[1], steamvr.wrong, wrong.load(), longest_change, held_up);
 }
 
