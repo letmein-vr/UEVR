@@ -29,6 +29,13 @@ public:
     PipelineTwins& twins() { return m_twins; }
     MaterialTwins& materials() { return m_materials; }
 
+    // With OFXR-Bridge. NVIDIA's driver does a list that only copies on the card's copy engine ("Present Promoted") once that list was ever
+    // handed to the queue DLSS-G's pacer presents from, which is the one UEVR and the bridge work on. Handed to a queue without a way to that
+    // engine it reads a null pointer inside ExecuteCommandLists: picture and window froze as generating began (2026-12-29, driver function
+    // +797b40, repeated in a small program). A view instance mask as the last thing in a list ends the promotion and does nothing else.
+    void keep_lists_off_copy_engine() { m_no_promotion = true; }
+    uint64_t kept_off() const { return m_kept_off.load(std::memory_order_relaxed); }
+
     // The engine's command signatures that draw. ExecuteIndirect also runs compute work, which must never be repeated and
     // which nothing else tells apart: the draw state of the pass before it is still set.
     void set_draw_signatures(const std::array<ID3D12CommandSignature*, 3>& signatures) {
@@ -39,6 +46,8 @@ public:
         std::scoped_lock _{m_mutex};
         if (m_tables.load() != 0) { return true; }
         if (device == nullptr) { return false; }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
+        m_has_mask = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) && options.ViewInstancingTier != D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
         const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
         const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64(PairedDraws::MARKS) * PairedDraws::MARK_SIZE, 1, 1, 1,
             DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -153,6 +162,10 @@ private:
     }
     static HRESULT WINAPI close(List* list) {
         GpuProfiler::get().step(list, GpuProfiler::END);
+        if (auto& self = get(); self.m_no_promotion.load(std::memory_order_relaxed) && self.m_has_mask && list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> newer{};
+            if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&newer)))) { newer->SetViewInstanceMask(1); self.m_kept_off.fetch_add(1, std::memory_order_relaxed); }
+        }
         return ((decltype(&close))hook_of(list).original[CLOSE])(list);
     }
     static void WINAPI dispatch(List* list, UINT x, UINT y, UINT z) {
@@ -234,6 +247,8 @@ private:
     std::mutex m_mutex{};
     std::atomic<uint32_t> m_tables{};
     std::atomic<bool> m_failed{};
+    std::atomic<bool> m_no_promotion{}, m_has_mask{};
+    std::atomic<uint64_t> m_kept_off{};
     std::array<Hook, 8> m_hooks{};
     std::array<std::atomic<ID3D12CommandSignature*>, 3> m_draw_signatures{};
     Microsoft::WRL::ComPtr<ID3D12Resource> m_marks{};

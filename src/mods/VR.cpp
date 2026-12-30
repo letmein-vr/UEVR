@@ -3759,6 +3759,10 @@ std::optional<std::string> VR::initialize_openxr() {
         straight.image_type = XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR;
     }
     uevr::empty_frames::Guard::get().install(m_openxr->instance, std::move(straight));
+    if (g_framework->is_dx12() && GetModuleHandleW(L"XR_APILAYER_XRFrameBridge_diagnostic.dll") != nullptr) {
+        uevr::quad_views::CommandListHooks::get().keep_lists_off_copy_engine();
+        spdlog::info("[VR] With OFXR-Bridge: command lists are kept off the driver's copy engine");
+    }
 
     // Step 4: Create a space
     spdlog::info("[VR] Creating OpenXR space");

@@ -569,6 +569,7 @@ static void run_counters(IDXGIAdapter* adapter) {
         HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[i].Get(), nullptr, IID_PPV_ARGS(&lists[i])));
         HR(lists[i].As(&new_lists[i]));
     }
+    hooks.keep_lists_off_copy_engine();
     void* const before = (*reinterpret_cast<void***>(lists[0].Get()))[12];
     EXPECT(hooks.install(device.Get()) && hooks.install(device.Get()) && hooks.complete());
     EXPECT((*reinterpret_cast<void***>(lists[0].Get()))[12] != before);
@@ -620,6 +621,8 @@ static void run_counters(IDXGIAdapter* adapter) {
     counters.set_enabled(true);
     const double on = time();
     counters.set_enabled(false);
+    EXPECT(SUCCEEDED(lists[0]->Close()) && SUCCEEDED(lists[1]->Close()) && hooks.kept_off() == 2);
+    HR(allocators[1]->Reset()); HR(lists[1]->Reset(allocators[1].Get(), nullptr));
     hooks.uninstall();
     EXPECT((*reinterpret_cast<void***>(lists[0].Get()))[12] == before);
     std::printf("draw counters: a draw call takes %.0f ns not hooked, %.0f ns hooked, %.0f ns counted\n", time(), off, on);
@@ -683,7 +686,8 @@ static void run_auto() {
     Game hard; const double b = hard.play(60, 15.0, 2.0); EXPECT(b < 0.05 && hard.turns == 1);                                  // Can not: generates, and stays with it.
     Game town; town.play(20, 8.0); town.play(20, 15.0); EXPECT(!town.rate.straight()); const double c = town.play(20, 8.0); EXPECT(c > 0.85 && town.rate.straight() && town.turns == 2); // There and back within 3 s.
     Game loads; loads.play(5, 8.0); for (int i = 0; i < 20; ++i) { loads.now += 0.4; loads.turns += loads.rate.frame(loads.now, 0.0, STEP); } loads.play(5, 8.0); EXPECT(loads.turns == 0); // Loading is no reason.
-    loads.now += 1.5; loads.turns += loads.rate.frame(loads.now, 0.0, STEP); loads.play(2.5, 14.0); loads.play(5, 8.0); EXPECT(loads.turns == 0); // Nor are the slow seconds after it.
+    loads.now += 1.5; loads.turns += loads.rate.frame(loads.now, 0.0, STEP); loads.play(14.0, 14.0); loads.play(5, 8.0); EXPECT(loads.turns == 0); // Nor are the slow seconds after it.
+    loads.play(10, 15.0); EXPECT(loads.turns == 1 && !loads.rate.straight()); // Being slow later is.
     // It looks as if it had room but never holds: tried less and less often.
     Game lies; int tries{}; double held{};
     while (lies.now < 200) { const bool s = lies.rate.straight(); const double took = s ? 14.0 : 22.2222; lies.now += took / 1000.0; held += s ? took / 1000.0 : 0.0; if (lies.rate.frame(lies.now, s ? 0.0 : 14.0, STEP) && lies.rate.straight()) { ++tries; } }

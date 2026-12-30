@@ -23,7 +23,7 @@ public:
         m_last = now;
         if (m_turned < 0.0) { m_turned = now; }
         const double took = (now - before) * 1000.0;
-        if (before < 0.0 || took > STANDS_MS) { // Loading, a menu opening: says nothing about the rate. After a long one the game goes on loading for a while.
+        if (before < 0.0 || took > STANDS_MS) { // Loading, a menu opening: says nothing about the rate. After a long one the game goes on loading for a while: 3 s were too few (2026-12-29, given up 6.5 s after the last one).
             m_frames.clear();
             if (before >= 0.0 && took > LOADS_MS) { m_quiet = now + LOADED; }
             return false;
@@ -55,7 +55,7 @@ public:
 
 private:
     // The bridge itself goes to its 1x after 2.5 s with a tenth to spare: this has to be sooner.
-    static constexpr double WINDOW = 1.5, SETTLES = 0.4, STANDS_MS = 100.0, LOADS_MS = 500.0, LOADED = 3.0, ENOUGH = 0.90, ROOM = 0.92, FIRST_PAUSE = 2.0, LONGEST_PAUSE = 32.0, SHORT_SPELL = 10.0;
+    static constexpr double WINDOW = 1.5, SETTLES = 0.4, STANDS_MS = 100.0, LOADS_MS = 500.0, LOADED = 15.0, ENOUGH = 0.90, ROOM = 0.92, FIRST_PAUSE = 2.0, LONGEST_PAUSE = 32.0, SHORT_SPELL = 10.0;
     struct Frame { double at, took, work; };
 
     bool turn(double now, bool straight) { m_straight = straight; m_turned = now; m_frames.clear(); return true; }
