@@ -181,7 +181,7 @@ inline AnalogInput validated_axis(AnalogInput input) {
 }
 
 constexpr bool passive_input_action(std::string_view action) {
-    return action == "/actions/default/in/Squeeze" || action.ends_with("Touch");
+    return action == "/actions/default/in/Squeeze" || action == "/actions/default/in/TrackpadForce" || action.ends_with("Touch");
 }
 
 constexpr bool write_default_binding(std::string_view filename, bool exists) {

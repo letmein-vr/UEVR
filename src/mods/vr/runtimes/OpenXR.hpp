@@ -785,6 +785,7 @@ public:
 
         {"/user/hand/*/input/trackpad", "touchpad"}, // vive & others
         {"/user/hand/*/input/trackpad/click", "touchpadclick"}, // vive & others
+        {"/user/hand/*/input/trackpad/force", "trackpadforce"}, // index: its trackpads have no click
         {"/user/hand/*/output/haptic", "haptic"}, // most of them
     });
 

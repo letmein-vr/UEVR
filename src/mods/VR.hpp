@@ -269,6 +269,7 @@ public:
     static const inline std::string s_action_back_button = "/actions/default/in/BackButton";
     static const inline std::string s_action_trigger_axis = "/actions/default/in/TriggerAxis";
     static const inline std::string s_action_squeeze = "/actions/default/in/Squeeze";
+    static const inline std::string s_action_trackpad_force = "/actions/default/in/TrackpadForce";
     static const inline std::array<std::string, 10> s_touch_actions{
         "/actions/default/in/TriggerTouch", "/actions/default/in/GripTouch",
         "/actions/default/in/BumperTouch", "/actions/default/in/JoystickTouch",
@@ -1386,6 +1387,7 @@ private:
     vr::VRActionHandle_t m_action_back_button{};
     vr::VRActionHandle_t m_action_trigger_axis{};
     vr::VRActionHandle_t m_action_squeeze{};
+    vr::VRActionHandle_t m_action_trackpad_force{};
     std::array<vr::VRActionHandle_t, 10> m_touch_actions{};
     vr::VRActionHandle_t m_action_haptic{};
     vr::VRActionHandle_t m_action_thumbrest_touch_left{};
@@ -1420,6 +1422,7 @@ private:
         { s_action_back_button, m_action_back_button },
         { s_action_trigger_axis, m_action_trigger_axis },
         { s_action_squeeze, m_action_squeeze },
+        { s_action_trackpad_force, m_action_trackpad_force },
         { s_touch_actions[0], m_touch_actions[0] },
         { s_touch_actions[1], m_touch_actions[1] },
         { s_touch_actions[2], m_touch_actions[2] },

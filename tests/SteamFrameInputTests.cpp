@@ -185,7 +185,7 @@ void controller_cache() {
     expect(sf::validated_axis({true, 1.5f}).value == 1 && sf::validated_axis({true, -0.5f}).value == 0,
         "trigger and grip axes are bounded independently");
     expect(!sf::validated_digital({false, true}).pressed, "inactive digital data never leaks a stale press");
-    for (const auto action : {"Squeeze", "GripTouch", "TriggerTouch", "BumperTouch", "JoystickTouch",
+    for (const auto action : {"Squeeze", "TrackpadForce", "GripTouch", "TriggerTouch", "BumperTouch", "JoystickTouch",
         "DPad_UpTouch", "DPad_RightTouch", "DPad_DownTouch", "DPad_LeftTouch", "StartButtonTouch", "BackButtonTouch"}) {
         expect(sf::passive_input_action(std::string{"/actions/default/in/"} + action), "new passive inputs never activate gamepad focus detection");
     }
@@ -267,11 +267,11 @@ void bindings(const std::filesystem::path& root, const std::filesystem::path& dr
         expect(actions.emplace(lower(action.at("name").get<std::string>()), action.at("type").get<std::string>()).second,
             "all manifest action names remain unique");
     }
-    expect(actions.size() == 43, "ten optional touch actions extend the existing native manifest");
+    expect(actions.size() == 44, "ten optional touch actions and the trackpad force extend the existing native manifest");
     for (const auto& action : manifest["actions"]) {
         const auto name = action.at("name").get<std::string>();
         if (name.ends_with("Bumper") || name.ends_with("StartButton") || name.ends_with("BackButton") ||
-            name.ends_with("TriggerAxis") || name.ends_with("Touch")) {
+            name.ends_with("TriggerAxis") || name.ends_with("TrackpadForce") || name.ends_with("Touch")) {
             expect(action.at("requirement") == "optional", "additional controls are not required on older controllers");
         }
     }
@@ -280,7 +280,7 @@ void bindings(const std::filesystem::path& root, const std::filesystem::path& dr
     const std::pair<const char*, uint64_t> legacy[]{
         {"binding_rift_json", 0x60de4ae9839fcd55ull}, {"bindings_oculus_touch_json", 0x6af803bab965db2dull},
         {"binding_vive", 0xbc3b9f7e0716d67bull}, {"bindings_vive_controller", 0xf1069b7c1e1ccd8dull},
-        {"bindings_knuckles", 0xa0d3018d392e3436ull}};
+        {"bindings_knuckles", 0x6f3fa9ef3c3eb82dull}};
     for (const auto& [name, expected] : legacy) {
         const auto body = definition(source, name);
         expect(hash(body) == expected, "pre-existing OpenVR controller JSON stays byte-identical");

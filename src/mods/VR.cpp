@@ -11474,7 +11474,7 @@ const char* VR::get_controller_type(vr::VRInputValueHandle_t source) const {
 uevr::steam_frame::DigitalInput VR::get_action_state(vr::VRActionHandle_t action, vr::VRInputValueHandle_t source) const {
     if ((get_runtime()->is_openvr() && source == vr::k_ulInvalidInputValueHandle) ||
         (source != m_left_joystick && source != m_right_joystick) || action == vr::k_ulInvalidActionHandle ||
-        action == m_action_trigger_axis || action == m_action_squeeze || action == m_action_joystick ||
+        action == m_action_trigger_axis || action == m_action_squeeze || action == m_action_trackpad_force || action == m_action_joystick ||
         action == m_action_pose || action == m_action_grip_pose || action == m_action_haptic) { return {}; }
     const auto known = std::any_of(m_action_handles.begin(), m_action_handles.end(),
         [&](const auto& entry) { return entry.second.get() == action; });
@@ -11485,7 +11485,7 @@ uevr::steam_frame::AnalogInput VR::get_action_axis(vr::VRActionHandle_t action, 
     const auto runtime = get_runtime();
     if (!runtime->loaded || (source != m_left_joystick && source != m_right_joystick) ||
         (runtime->is_openvr() && source == vr::k_ulInvalidInputValueHandle) ||
-        action == vr::k_ulInvalidActionHandle || (action != m_action_trigger_axis && action != m_action_squeeze)) { return {}; }
+        action == vr::k_ulInvalidActionHandle || (action != m_action_trigger_axis && action != m_action_squeeze && action != m_action_trackpad_force)) { return {}; }
     if (runtime->is_openvr()) {
         vr::InputAnalogActionData_t data{};
         if (vr::VRInput()->GetAnalogActionData(action, &data, sizeof(data), source) == vr::VRInputError_None) {

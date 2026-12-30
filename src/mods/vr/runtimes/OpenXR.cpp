@@ -3282,6 +3282,21 @@ std::optional<std::string> OpenXR::initialize_actions(const std::string& json_st
                 }
             }
 
+            // A saved file from before the trackpad's force was an action would silently lose it.
+            if (controller == "/interaction_profiles/valve/index_controller" && this->action_set.action_map.contains("trackpadforce")) {
+                for (const auto hand : {VRRuntime::Hand::LEFT, VRRuntime::Hand::RIGHT}) {
+                    auto& path_map = this->hands[hand].profiles[controller].path_map;
+                    if (path_map.contains("trackpadforce")) { continue; }
+                    const auto path_str = std::string{"/user/hand/"} + (hand == VRRuntime::Hand::LEFT ? "left" : "right") + "/input/trackpad/force";
+                    XrPath p{XR_NULL_PATH};
+                    if (xrStringToPath(this->instance, path_str.c_str(), &p) == XR_SUCCESS && p != XR_NULL_PATH &&
+                        attempt_add_binding(controller, { this->action_set.action_map["trackpadforce"], p })) {
+                        path_map["trackpadforce"] = p;
+                        spdlog::info("[VR] Added {} to the saved Index bindings", path_str);
+                    }
+                }
+            }
+
             for (auto it : j["vector2_associations"]) {
                 const auto activator_name = it["activator"].get<std::string>();
                 const auto modifier_name = it["modifier"].get<std::string>();

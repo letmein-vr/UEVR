@@ -120,6 +120,11 @@ std::string VR::actions_json = R"(
       "type": "vector1"
     },
     {
+      "name": "/actions/default/in/TrackpadForce",
+      "type": "vector1",
+      "requirement": "optional"
+    },
+    {
       "name": "/actions/default/in/TriggerTouch",
       "type": "boolean",
       "requirement": "optional"
@@ -693,6 +698,24 @@ std::string VR::bindings_knuckles = R"(
             }
          ],
          "sources" : [
+            {
+               "inputs" : {
+                  "force" : {
+                     "output" : "/actions/default/in/trackpadforce"
+                  }
+               },
+               "mode" : "force_sensor",
+               "path" : "/user/hand/left/input/trackpad"
+            },
+            {
+               "inputs" : {
+                  "force" : {
+                     "output" : "/actions/default/in/trackpadforce"
+                  }
+               },
+               "mode" : "force_sensor",
+               "path" : "/user/hand/right/input/trackpad"
+            },
             {
                "inputs" : {
                   "force" : {
