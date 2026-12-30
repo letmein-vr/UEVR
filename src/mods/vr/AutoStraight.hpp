@@ -15,7 +15,7 @@ public:
     double kept() const { return m_kept; }       // The share of the headset's steps that got a frame, when it last gave up.
     double needed_ms() const { return m_needed; } // What nine of ten frames needed, when it last tried again.
 
-    void begin_anew() { m_straight = true; m_turned = -1.0; m_pause = FIRST_PAUSE; m_frames.clear(); m_last = -1.0; }
+    void begin_anew() { m_straight = true; m_turned = -1.0; m_pause = FIRST_PAUSE; m_frames.clear(); m_last = m_quiet = -1.0; }
 
     // After every wait for a frame. `now`: seconds. `waited_ms`: how long that wait took. `period_ms`: the headset's step. True: it changed its mind.
     bool frame(double now, double waited_ms, double period_ms) {
@@ -23,7 +23,12 @@ public:
         m_last = now;
         if (m_turned < 0.0) { m_turned = now; }
         const double took = (now - before) * 1000.0;
-        if (before < 0.0 || took > STANDS_MS) { m_frames.clear(); return false; } // Loading, a menu opening: says nothing about the rate.
+        if (before < 0.0 || took > STANDS_MS) { // Loading, a menu opening: says nothing about the rate. After a long one the game goes on loading for a while.
+            m_frames.clear();
+            if (before >= 0.0 && took > LOADS_MS) { m_quiet = now + LOADED; }
+            return false;
+        }
+        if (now < m_quiet) { return false; }
         if (now - m_turned < SETTLES) { return false; }
         m_frames.push_back({now, took, (std::max)(0.0, took - waited_ms)});
         while (now - m_frames.front().at > WINDOW) { m_frames.pop_front(); }
@@ -50,7 +55,7 @@ public:
 
 private:
     // The bridge itself goes to its 1x after 2.5 s with a tenth to spare: this has to be sooner.
-    static constexpr double WINDOW = 1.5, SETTLES = 0.4, STANDS_MS = 100.0, ENOUGH = 0.90, ROOM = 0.92, FIRST_PAUSE = 2.0, LONGEST_PAUSE = 32.0, SHORT_SPELL = 10.0;
+    static constexpr double WINDOW = 1.5, SETTLES = 0.4, STANDS_MS = 100.0, LOADS_MS = 500.0, LOADED = 3.0, ENOUGH = 0.90, ROOM = 0.92, FIRST_PAUSE = 2.0, LONGEST_PAUSE = 32.0, SHORT_SPELL = 10.0;
     struct Frame { double at, took, work; };
 
     bool turn(double now, bool straight) { m_straight = straight; m_turned = now; m_frames.clear(); return true; }
@@ -58,6 +63,6 @@ private:
     std::atomic<bool> m_straight{true};
     bool m_tried{};
     std::deque<Frame> m_frames{};
-    double m_last{-1.0}, m_turned{-1.0}, m_pause{FIRST_PAUSE}, m_kept{1.0}, m_needed{};
+    double m_last{-1.0}, m_turned{-1.0}, m_quiet{-1.0}, m_pause{FIRST_PAUSE}, m_kept{1.0}, m_needed{};
 };
 } // namespace uevr::quad_views

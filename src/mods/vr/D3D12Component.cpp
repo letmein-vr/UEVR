@@ -2381,7 +2381,7 @@ void D3D12Component::composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_R
 bool D3D12Component::submit_quad_split(VR* vr) {
     using Index = runtimes::OpenXR::SwapchainIndex;
     vr->m_openxr->quad_split = {};
-    if (!m_quad_split.active || !m_quad_view_compositor.sheets_fit(m_quad_split.layout) || !m_openxr.ensure_quad_split(m_quad_split.layout, m_quad_view_compositor.sheet(false))) { return false; }
+    if (!m_quad_split.active || uevr::headset_path::path().frame_straight() || !m_quad_view_compositor.sheets_fit(m_quad_split.layout) || !m_openxr.ensure_quad_split(m_quad_split.layout, m_quad_view_compositor.sheet(false))) { return false; }
     for (const bool inner : {false, true}) {
         if (!m_openxr.copy((uint32_t)(inner ? Index::QUAD_INNER : Index::QUAD_OUTER), m_quad_view_compositor.sheet(inner), std::nullopt, std::nullopt, uevr::quad_views::Compositor::SHEET_STATE, nullptr)) { return false; }
     }
@@ -4811,7 +4811,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             SPDLOG_INFO_EVERY_N_SEC(2, "[OpenXR][debug] Skipping UI copy for perf isolation");
         } else {
             if (is_right_eye_frame) {
-                if (use_2d_screen) {
+                if (use_2d_screen && m_openxr.ensure_late(runtimes::OpenXR::SwapchainIndex::UI_RIGHT)) {
                     if (is_afr) {
                         m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT, m_2d_screen_tex[0].texture.Get(), draw_2d_view, clear_rt, ENGINE_SRC_COLOR);
                     } else {
@@ -4923,7 +4923,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                                 const auto ui_desc = ui_submit_texture->GetDesc();
                                 const auto frame = bl4_hud_panels::build_frame(panels, (uint32_t)ui_desc.Width, ui_desc.Height, shown_mask);
 
-                                if (frame.valid && ensure_bl4_hud_panel_resources(device, ui_desc)) {
+                                if (frame.valid && m_openxr.ensure_late(runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS) && ensure_bl4_hud_panel_resources(device, ui_desc)) {
                                     const auto layout_changed = !bl4_hud_panels::same_layout(frame, m_bl4_hud_panels_clean_layout);
                                     const auto update_panels = [this, ui_submit_texture, frame, layout_changed](d3d12::CommandContext& commands, ID3D12Resource* atlas) {
                                         constexpr auto SRV_STATE = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -6001,7 +6001,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             const auto ui_pose_basis = ui_pose_diagnostics_enabled ? vr->build_ui_layer_pose_basis(frame_count) : vrmod::UILayerPoseBasis{};
             const auto* ui_pose_basis_ptr = ui_pose_diagnostics_enabled ? &ui_pose_basis : nullptr;
 
-            if (!suppress_ui_copy && use_2d_screen) {
+            if (!suppress_ui_copy && use_2d_screen && m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT)) {
                 if (shf_auto_2d_screen && shf_texture_diagnostics_enabled()) {
                     SPDLOG_INFO_EVERY_N_SEC(
                         2,
@@ -7733,8 +7733,14 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
     virtual_desktop_dummy_swapchain_create_info.height = 4;
     virtual_desktop_dummy_swapchain_create_info.createFlags = XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT; // so we dont need to acquire/release/wait
 
+    // SteamVR allows only so many, and with OFXR-Bridge most exist twice: there, what may never be used is made once it is.
+    const bool sparing = uevr::headset_path::path().on() && standard_swapchain_create_info.sampleCount == 1;
+    this->late.clear();
+
     // The virtual desktop dummy texture
-    if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::DUMMY_VIRTUAL_DESKTOP, virtual_desktop_dummy_swapchain_create_info, virtual_desktop_dummy_desc)) {
+    if (sparing && !openxr->push_dummy_projection) {
+        spdlog::info("[VR] No swapchain for Virtual Desktop, it is not in use");
+    } else if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::DUMMY_VIRTUAL_DESKTOP, virtual_desktop_dummy_swapchain_create_info, virtual_desktop_dummy_desc)) {
         return err;
     }
 
@@ -7759,7 +7765,9 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
         return err;
     }
 
-    if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT, desktop_rt_swapchain_create_info, desktop_rt_desc)) {
+    if (sparing) {
+        this->late[(uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT] = desktop_rt_swapchain_create_info;
+    } else if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::UI_RIGHT, desktop_rt_swapchain_create_info, desktop_rt_desc)) {
         return err;
     }
 
@@ -7778,8 +7786,9 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
         hud_panels_desc.Width = bl4_hud_panels::ATLAS_WIDTH;
         hud_panels_desc.Height = bl4_hud_panels::ATLAS_HEIGHT;
 
-        spdlog::info("[VR] Creating UI panels swapchain {}x{}", bl4_hud_panels::ATLAS_WIDTH, bl4_hud_panels::ATLAS_HEIGHT);
-        if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS, hud_panels_swapchain_create_info, hud_panels_desc)) {
+        if (sparing) {
+            this->late[(uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS] = hud_panels_swapchain_create_info;
+        } else if (auto err = create_swapchain((uint32_t)runtimes::OpenXR::SwapchainIndex::BL4_HUD_PANELS, hud_panels_swapchain_create_info, hud_panels_desc)) {
             return err;
         }
     }
@@ -8049,6 +8058,7 @@ bool D3D12Component::OpenXR::ensure_quad_split(const uevr::quad_views::Layout& l
             xrDestroySwapchain(old->second.handle);
             runtime.swapchains.erase(old);
         }
+        const uevr::headset_path::OnlyBridge no_twin{}; // Straight to SteamVR go the whole eyes.
         auto created = uevr::dispatch_movie::create_images<XrSwapchainImageD3D12KHR>(runtime.session, w, h, XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
         SwapchainContext made;
         bool good = created && uevr::native_array::format_family(created->images[0].texture->GetDesc().Format) == uevr::native_array::format_family(like->GetDesc().Format);
@@ -8069,6 +8079,39 @@ bool D3D12Component::OpenXR::ensure_quad_split(const uevr::quad_views::Layout& l
         runtime.swapchains[index] = {std::exchange(created->handle, XR_NULL_HANDLE), int32_t(w), int32_t(h)};
         SPDLOG_INFO("[QuadSplit] Swapchain for the {} made: {}x{}", inner ? "sharp areas" : "outer views", w, h);
     }
+    return true;
+}
+
+bool D3D12Component::OpenXR::ensure_late(runtimes::OpenXR::SwapchainIndex which) {
+    std::scoped_lock lock{mtx};
+    const auto index = (uint32_t)which;
+    if (contexts.contains(index)) { return true; }
+    const auto wanted = late.find(index);
+    auto& runtime = *VR::get()->m_openxr;
+    const auto now = std::chrono::steady_clock::now();
+    if (wanted == late.end() || runtime.session == XR_NULL_HANDLE || now < late_refused) { return false; }
+    std::scoped_lock swapchain_lock{runtime.swapchain_mtx};
+    const auto w = wanted->second.width, h = wanted->second.height;
+    auto created = uevr::dispatch_movie::create_images<XrSwapchainImageD3D12KHR>(runtime.session, w, h, XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR, wanted->second.format);
+    SwapchainContext made;
+    bool good = created.has_value();
+    if (good) {
+        made.textures = std::move(created->images);
+        for (size_t i = 0; i < made.textures.size(); ++i) {
+            auto texture = std::make_unique<d3d12::TextureContext>();
+            good = good && texture->commands.setup(L"OpenXR late swapchain");
+            made.texture_contexts.push_back(std::move(texture));
+        }
+    }
+    if (!good) {
+        late_refused = now + std::chrono::seconds(5);
+        SPDLOG_WARN("[VR] No swapchain {} of {}x{}: tried again in 5 s", index, w, h);
+        return false;
+    }
+    contexts[index] = std::move(made);
+    runtime.swapchains[index] = {std::exchange(created->handle, XR_NULL_HANDLE), int32_t(w), int32_t(h)};
+    runtime.cache_swapchain_dimensions(index, w, h);
+    SPDLOG_INFO("[VR] Swapchain {} made now that it is needed: {}x{}", index, w, h);
     return true;
 }
 

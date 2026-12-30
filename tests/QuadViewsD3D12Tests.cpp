@@ -644,9 +644,9 @@ struct Runtime { // Rate 5 ms, so that many changes fit into the test.
 } steamvr;
 struct Swap { int next{}, held{-1}, filled{-1}; }; // Three images each. The bridge's handles are below 100, SteamVR's from 100 on.
 static std::map<uint64_t, Swap> chains; static std::mutex chains_mutex; static std::atomic<int> wrong{}, writes_before{}, writes_after{}; static uint64_t made_bridge{1}, made_steamvr{100};
-static std::atomic<bool> wanted{}, stop{}; static std::atomic<uint64_t> to_bridge{};
+static std::atomic<bool> wanted{}, stop{}, refuses{}; static std::atomic<uint64_t> to_bridge{};
 static XrSwapchain h(uint64_t v) { return (XrSwapchain)v; }
-template <int BASE> static XrResult XRAPI_PTR create(XrSession, const XrSwapchainCreateInfo*, XrSwapchain* o) { std::scoped_lock l{chains_mutex}; const auto n = BASE ? made_steamvr++ : made_bridge++; chains[n]; *o = h(n); return XR_SUCCESS; }
+template <int BASE> static XrResult XRAPI_PTR create(XrSession, const XrSwapchainCreateInfo*, XrSwapchain* o) { if (BASE && refuses) { return XR_ERROR_LIMIT_REACHED; } std::scoped_lock l{chains_mutex}; const auto n = BASE ? made_steamvr++ : made_bridge++; chains[n]; *o = h(n); return XR_SUCCESS; }
 template <int BASE> static uint64_t mine(XrSwapchain c) { const auto n = (uint64_t)c; if ((n >= 100) != (BASE != 0) || !chains.contains(n)) { ++wrong; } return n; }
 template <int BASE> static XrResult XRAPI_PTR destroy(XrSwapchain c) { std::scoped_lock l{chains_mutex}; chains.erase(mine<BASE>(c)); return XR_SUCCESS; }
 template <int BASE> static XrResult XRAPI_PTR images(XrSwapchain c, uint32_t cap, uint32_t* n, XrSwapchainImageBaseHeader* o) { std::scoped_lock l{chains_mutex}; const auto k = mine<BASE>(c); *n = 3; for (uint32_t i = 0; cap && i < 3; ++i) { ((XrSwapchainImageD3D12KHR*)o)[i].texture = (ID3D12Resource*)(k * 10 + i); } return XR_SUCCESS; }
@@ -683,6 +683,7 @@ static void run_auto() {
     Game hard; const double b = hard.play(60, 15.0, 2.0); EXPECT(b < 0.05 && hard.turns == 1);                                  // Can not: generates, and stays with it.
     Game town; town.play(20, 8.0); town.play(20, 15.0); EXPECT(!town.rate.straight()); const double c = town.play(20, 8.0); EXPECT(c > 0.85 && town.rate.straight() && town.turns == 2); // There and back within 3 s.
     Game loads; loads.play(5, 8.0); for (int i = 0; i < 20; ++i) { loads.now += 0.4; loads.turns += loads.rate.frame(loads.now, 0.0, STEP); } loads.play(5, 8.0); EXPECT(loads.turns == 0); // Loading is no reason.
+    loads.now += 1.5; loads.turns += loads.rate.frame(loads.now, 0.0, STEP); loads.play(2.5, 14.0); loads.play(5, 8.0); EXPECT(loads.turns == 0); // Nor are the slow seconds after it.
     // It looks as if it had room but never holds: tried less and less often.
     Game lies; int tries{}; double held{};
     while (lies.now < 200) { const bool s = lies.rate.straight(); const double took = s ? 14.0 : 22.2222; lies.now += took / 1000.0; held += s ? took / 1000.0 : 0.0; if (lies.rate.frame(lies.now, s ? 0.0 : 14.0, STEP) && lies.rate.straight()) { ++tries; } }
@@ -730,6 +731,13 @@ static void run_way() {
         for (int k = 0; k < 6; ++k) { EXPECT(((uint64_t)textures[i][k].texture >= 1000) == (k >= 3)); }
     };
     for (int i = 0; i < 3; ++i) { make(i); }
+    { // Only the bridge's: no twin. Refused by SteamVR: through the bridge for as long as it lives, not for good.
+        const auto before = made_steamvr; XrSwapchain one{}; uint32_t n{};
+        { const uevr::headset_path::OnlyBridge no_twin{}; EXPECT(path.create({}, &info, &one) == XR_SUCCESS); }
+        path.images(one, 0, &n, nullptr); EXPECT(n == 3 && made_steamvr == before && path.possible()); path.destroy(one);
+        refuses = true; EXPECT(path.create({}, &info, &one) == XR_SUCCESS); refuses = false;
+        path.images(one, 0, &n, nullptr); EXPECT(n == 3 && !path.possible()); path.destroy(one); EXPECT(path.possible());
+    }
     uint64_t frames[2]{}, held_up{}; double longest_change{}; bool was{};
     for (int n = 0; n < 1600; ++n) {
         if (n % 40 == 0) { wanted = !wanted; }

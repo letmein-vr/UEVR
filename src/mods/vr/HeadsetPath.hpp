@@ -8,6 +8,7 @@
 //
 //  - Every swapchain gets a twin of SteamVR's own. Its images stand behind the bridge's in the same list, so that UEVR sees one swapchain
 //    with more images; which half it gets depends on the way.
+//    SteamVR allows a program 16 swapchains, the bridge's own among them: what is only used while frames are generated gets no twin (OnlyBridge).
 //  - The bridge's own thread goes on asking SteamVR for frames. While the way is straight, those calls are answered here and never reach it.
 //    A frame it had really begun is let through to its end first: SteamVR knows only one owner of the frame loop at a time.
 //  - The way changes only between two frames of the game.
@@ -41,6 +42,14 @@ struct Calls {
     std::function<XrResult(XrSession, const XrFrameEndInfo*)> end{};
 };
 
+// While one of these lives, the swapchains this thread makes get no twin.
+struct OnlyBridge {
+    OnlyBridge() { on = true; }
+    ~OnlyBridge() { on = false; }
+    OnlyBridge(const OnlyBridge&) = delete;
+    static inline thread_local bool on{};
+};
+
 class Path {
 public:
     using Clock = std::chrono::steady_clock;
@@ -62,25 +71,29 @@ public:
     }
     bool on() const { return m_on; }
     bool straight() const { return m_straight; }
-    bool possible() const { return m_on && !m_broken && (!m_.allowed || m_.allowed()) && m_.usable(); }
+    bool frame_straight() const { return m_frame_straight; }
+    bool possible() const { return m_on && !m_broken && m_lacking == 0 && (!m_.allowed || m_.allowed()) && m_.usable(); }
     uint64_t knocks() const { return m_knocks; }
 
     // ---- What UEVR calls.
     XrResult create(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain* out) {
         const auto result = m_.bridged.create(session, info, out);
-        if (result != XR_SUCCESS || info->createFlags != 0) { return result; }
+        if (result != XR_SUCCESS) { spdlog::warn("[HeadsetPath] The bridge made no swapchain of {}x{} ({}); {} made so far, {} of them twice", info->width, info->height, (int)result, m_made.load(), m_chains.size()); return result; }
+        ++m_made;
+        if (info->createFlags != 0 || OnlyBridge::on) { return result; }
         XrSwapchain twin{XR_NULL_HANDLE};
         const auto second = m_.straight.create(session, info, &twin);
         std::scoped_lock _{m_mutex};
-        if (XR_FAILED(second)) { m_broken = true; spdlog::warn("[HeadsetPath] SteamVR made no swapchain of {}x{} ({}): all goes through the bridge", info->width, info->height, (int)second); return result; }
-        m_chains[*out] = {twin};
+        m_chains[*out] = {XR_FAILED(second) ? XR_NULL_HANDLE : twin};
+        if (XR_FAILED(second)) { ++m_lacking; spdlog::warn("[HeadsetPath] SteamVR made no second swapchain of {}x{} ({}), with {} made and {} of them twice: while it is in use, all goes through the bridge", info->width, info->height, (int)second, m_made.load(), m_chains.size()); }
         return result;
     }
     XrResult destroy(XrSwapchain chain) {
         XrSwapchain twin{XR_NULL_HANDLE};
         {
             std::scoped_lock _{m_mutex};
-            if (const auto it = m_chains.find(chain); it != m_chains.end()) { twin = it->second.twin; m_held -= it->second.held; m_chains.erase(it); }
+            if (const auto it = m_chains.find(chain); it != m_chains.end()) { twin = it->second.twin; m_held -= it->second.held; m_lacking -= twin == XR_NULL_HANDLE; m_chains.erase(it); }
+            m_made -= m_made != 0;
         }
         if (twin != XR_NULL_HANDLE) { m_.straight.destroy(twin); }
         return m_.bridged.destroy(chain);
@@ -176,7 +189,7 @@ public:
         std::scoped_lock _{m_mutex};
         m_straight = m_frame_straight = false; m_open = false; m_held = 0;
         m_broken = m_broken || m_on;
-        m_chains.clear(); m_waits.clear(); m_begun = NONE;
+        m_chains.clear(); m_made = m_lacking = 0; m_waits.clear(); m_begun = NONE;
         m_changed.notify_all();
     }
 
@@ -320,6 +333,7 @@ private:
 
     Setup m_{};
     std::atomic<bool> m_on{}, m_broken{};
+    std::atomic<uint32_t> m_made{}, m_lacking{}; // Swapchains of UEVR; those SteamVR refused a twin for.
     std::mutex m_mutex{};
     std::condition_variable m_changed{};
     std::unordered_map<XrSwapchain, Chain> m_chains{};

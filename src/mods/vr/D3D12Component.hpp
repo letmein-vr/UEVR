@@ -426,6 +426,9 @@ private:
         void destroy_swapchains();
         bool ensure_quad_split(const uevr::quad_views::Layout& layout, ID3D12Resource* like);
         void wait_for_quad_split();
+        bool ensure_late(runtimes::OpenXR::SwapchainIndex which); // One that is only made once it is needed.
+        std::unordered_map<uint32_t, XrSwapchainCreateInfo> late{};
+        std::chrono::steady_clock::time_point late_refused{};
         bool ensure_dispatch_movie(uint32_t width, uint32_t height, uint64_t epoch);
         bool copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame);
         bool retire_dispatch_movie(bool drain);

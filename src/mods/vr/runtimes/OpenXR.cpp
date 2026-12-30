@@ -4097,7 +4097,8 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     // I am actually not sure why this fixes the issue, but it does. and even makes the SteamVR overlay work completely fine.
     const auto should_push_dummy = !omit_native_fix_scene && this->push_dummy_projection == true &&
                                    !pipelined_stage_views.empty() && 
-                                   this->ever_submitted == true;
+                                   this->ever_submitted == true &&
+                                   this->swapchains.contains((uint32_t)OpenXR::SwapchainIndex::DUMMY_VIRTUAL_DESKTOP);
 
     XrCompositionLayerProjection dummy_projection_layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     std::array<XrCompositionLayerProjectionView, 2> dummy_projection_layer_views{};
