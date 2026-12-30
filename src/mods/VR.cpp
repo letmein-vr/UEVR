@@ -83,6 +83,7 @@
 #include "vr/VisibleCheck.hpp"
 #include "../../lua-api/lib/include/ScriptLines.hpp"
 #include "vr/StallWatch.hpp"
+#include "vr/BusyWatch.hpp"
 #include "vr/GameQueue.hpp"
 
 namespace {
@@ -5386,9 +5387,39 @@ bool VR::should_defer_stalker2_openxr_frame_for_transition(const char* reason) {
     return true;
 }
 
+namespace {
+// Which of the values are objects of the game, and what they are called: the ones seen most, and how many of each class. On the game thread.
+std::vector<std::pair<size_t, std::string>> name_held_objects(const std::map<uintptr_t, size_t>& held) {
+    std::vector<std::pair<size_t, std::string>> out{};
+    std::map<std::string, std::pair<size_t, size_t>> classes{}; // looks, objects
+    auto* const objects = sdk::FUObjectArray::get();
+    if (objects == nullptr) { return out; }
+    for (int32_t i = 0, count = objects->get_object_count(); i < count; ++i) {
+        const auto* const item = objects->get_object(i);
+        const auto* const object = item != nullptr ? item->get_object() : nullptr;
+        const auto found = object != nullptr ? held.find(reinterpret_cast<uintptr_t>(object)) : held.end();
+        if (found == held.end()) { continue; }
+        const auto name = utility::narrow(object->get_full_name());
+        out.emplace_back(found->second, name);
+        auto& of_class = classes[name.substr(0, name.find(' '))];
+        of_class.first += found->second;
+        ++of_class.second;
+    }
+    std::ranges::sort(out, std::greater{});
+    if (out.size() > 30) { out.resize(30); }
+    std::vector<std::pair<size_t, std::string>> kinds{};
+    for (const auto& [name, n] : classes) { kinds.emplace_back(n.first, std::format("class {}: {} objects", name, n.second)); }
+    std::ranges::sort(kinds, std::greater{});
+    if (kinds.size() > 10) { kinds.resize(10); }
+    out.insert(out.end(), kinds.begin(), kinds.end());
+    return out;
+}
+} // namespace
+
 void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     ZoneScopedN(__FUNCTION__);
     uevr::quad_views::StallWatch::get().tick();
+    uevr::quad_views::BusyWatch::get().tick(name_held_objects);
     uevr::quad_views::FrameParts::get().tick();
     uevr::quad_views::DriverThreads::run();
     uevr::quad_views::VisibleCheck::new_frame();

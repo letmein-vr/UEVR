@@ -24,6 +24,7 @@
 #include <openxr/openxr_platform.h>
 #include "mods/vr/DeliveryGuard.hpp"
 #include "mods/vr/HeadsetPath.hpp"
+#include "mods/vr/BusyWatch.hpp"
 #pragma comment(lib, "dxguid.lib") // The names of queues.
 #include <d3dcompiler.h>
 #include <DirectXPackedVector.h>
@@ -1037,6 +1038,48 @@ RWByteAddressBuffer count : register(u0);
         (unsigned long long)together, (unsigned long long)missed, runs_total, lit[1][0], lit[1][1], lit[1][2], lit[1][3], control, control_main);
 }
 
+// The busy watch: a thread that works in a known chain with a known object must be seen in that chain, with that object.
+namespace busy_test {
+std::atomic<bool> stop{};
+std::atomic<uint64_t> work{};
+struct Thing { uint64_t value[8]{}; };
+__declspec(noinline) double inner(Thing* thing, int n) {
+    double sum{};
+    for (int i = 0; i < n; ++i) { thing->value[i % 8] += i; sum += std::sqrt(double(thing->value[(i + 3) % 8])); }
+    return sum + double(thing->value[0]);
+}
+__declspec(noinline) double middle(Thing* thing, int n) {
+    alignas(16) volatile double room[600]{};
+    for (int i = 0; i < 4; ++i) { room[i * 7] = room[i * 7] + inner(thing, n + i); }
+    return room[0] + room[7];
+}
+__declspec(noinline) void outer(Thing* thing) { while (!stop) { work += uint64_t(middle(thing, 20000)) & 1; thing->value[1] = 1; } }
+
+void run() {
+    using uevr::quad_views::BusyWatch;
+    auto* const thing = new Thing{};
+    std::atomic<HANDLE> handle{};
+    std::thread busy{[&] { handle = BusyWatch::open_self(); outer(thing); }};
+    while (handle.load() == nullptr) { Sleep(1); }
+    const auto seen = BusyWatch::observe(handle.load(), 200, 2);
+    stop = true;
+    busy.join();
+    const auto start_of = [](auto* f) {
+        auto at = reinterpret_cast<uintptr_t>(f);
+        if (*reinterpret_cast<uint8_t*>(at) == 0xE9) { at += 5 + *reinterpret_cast<int32_t*>(at + 1); }
+        return at;
+    };
+    size_t whole{};
+    for (const auto& way : seen.ways) {
+        const auto o = std::ranges::find(way, start_of(&outer)), m = std::ranges::find(way, start_of(&middle));
+        if (o != way.end() && m == o + 1) { ++whole; }
+    }
+    const auto held = seen.held.contains(reinterpret_cast<uintptr_t>(thing)) ? seen.held.at(reinterpret_cast<uintptr_t>(thing)) : 0;
+    std::printf("busy watch: %zu looks, chain whole in %zu, object seen in %zu; %s\n", seen.looks, whole, held, BusyWatch::main_way(seen).c_str());
+    if (seen.looks < 190 || whole * 100 < seen.looks * 95 || held * 100 < seen.looks * 95) { ++failures; std::printf("FAIL busy watch\n"); }
+}
+} // namespace busy_test
+
 int main(int argc, char** argv) {
     ComPtr<ID3D12Debug> debug;
     { // Before the debug layer, which wraps the command lists.
@@ -1045,6 +1088,7 @@ int main(int argc, char** argv) {
         first.Reset();
         if (plain && SUCCEEDED(plain->EnumWarpAdapter(IID_PPV_ARGS(&first)))) { run_paired(first.Get(), "software"); }
     }
+    if (argc > 1 && std::strcmp(argv[1], "busy") == 0) { busy_test::run(); std::printf("busy watch: %d failed\n", failures); return failures ? 1 : 0; }
     if (argc > 1 && std::strcmp(argv[1], "way") == 0) { run_way(); std::printf("way past the bridge: %d failed\n", failures); return failures ? 1 : 0; }
     if (argc > 1 && std::strcmp(argv[1], "guard") == 0) { // Its own process: it hooks Direct3D for good. "guard top": with the command list hooks.
         ComPtr<IDXGIFactory6> plain; ComPtr<IDXGIAdapter1> first;

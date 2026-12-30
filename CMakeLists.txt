@@ -2007,6 +2007,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/BridgeCamera.hpp"
 	"src/mods/vr/BridgeGuides.hpp"
 	"src/mods/vr/BridgeState.hpp"
+	"src/mods/vr/BusyWatch.hpp"
 	"src/mods/vr/CVarDiagnostics.hpp"
 	"src/mods/vr/CVarExistingPriority.hpp"
 	"src/mods/vr/CVarManager.hpp"
