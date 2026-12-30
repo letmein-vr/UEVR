@@ -58,6 +58,8 @@ static const int MOTION_TILE = 8; // rendered px
 static const float STRETCHED = 0.7;
 static const float ROUGH = 8.0; // px
 static const int SPREAD = 48; // px, how far background is carried into a place no eye has seen
+static const int SHINE_TAPS = 3;
+static const float SHINE_STEP = 10.0; // px
 
 #ifdef SHOW_SOURCE // for looking at which rule filled a pixel
 #define SHOW(color, tint) float4(lerp(color, tint, 0.4), 1.0)
@@ -424,6 +426,29 @@ bool is_outline(Texture2D<float> depth_texture, float2 p, float depth)
     return depth > farthest * NEARER + g_edge;
 }
 
+// How a near thing shines depends on the eye. Its place comes from the drawn eye, but with that eye's highlights it would
+// flicker: this one shows its own again in the next frame. The difference in brightness around it, without the detail.
+float3 own_shine(float2 drawn_at, float drawn_depth, float2 last_at, float last_depth)
+{
+    float3 sum = 0.0;
+    float count = 0.0;
+    [loop] for (int i = 0; i < SHINE_TAPS * SHINE_TAPS; ++i)
+    {
+        const float2 o = float2(i % SHINE_TAPS - SHINE_TAPS / 2, i / SHINE_TAPS - SHINE_TAPS / 2) * SHINE_STEP;
+        const float2 a = drawn_at + o;
+        const float2 b = last_at + o;
+        if (any(min(a, b) < 0.0) || any(max(a, b) >= g_size))
+            continue;
+        const float da = g_depth.Load(int3(int2(a), 0));
+        const float db = g_history_depth.Load(int3(int2(b), 0));
+        if (max(da, drawn_depth) > min(da, drawn_depth) * CONTINUOUS || max(db, last_depth) > min(db, last_depth) * CONTINUOUS)
+            continue;
+        sum += g_history_color.SampleLevel(g_linear, b / g_size, 0).rgb - g_color.SampleLevel(g_linear, a / g_size, 0).rgb;
+        count += 1.0;
+    }
+    return sum / max(count, 1.0);
+}
+
 [numthreads(GROUP, GROUP, 1)]
 void FillGaps(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_group : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
@@ -474,7 +499,10 @@ void FillGaps(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in
         }
         else if (belongs || g_has_history != 0)
         {
-            g_warped_color[id.xy] = SHOW(g_color.SampleLevel(g_linear, surface_place / g_size, 0).rgb, float3(1.0, 0.0, 0.0));
+            float3 color = g_color.SampleLevel(g_linear, surface_place / g_size, 0).rgb;
+            if (moved_depth > 0.0 && is_same(surface_depth, moved_depth))
+                color = saturate(color + own_shine(surface_place, rendered_depth(surface_place), moved_from, history_depth(moved_from)));
+            g_warped_color[id.xy] = SHOW(color, float3(1.0, 0.0, 0.0));
         }
         return;
     }

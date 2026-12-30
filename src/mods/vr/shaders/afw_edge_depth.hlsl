@@ -172,13 +172,23 @@ float2 own_motion(float2 uv, int2 center, int2 source, float depth)
     [unroll] for (i = 0; i < N * N; ++i)
     {
         const int2 o = int2(i % N, i / N) - (SEARCH + 1);
+        d[i] = 0.0;
+        if (any(abs(o) > SEARCH))
+            continue;
         d[i] = load_depth(source + o);
-        if (all(abs(o) <= SEARCH) && is_nearer(d[i], depth))
+        if (is_nearer(d[i], depth))
             beside_nearer = true;
     }
 
     if (!beside_nearer)
         return mv;
+
+    [unroll] for (i = 0; i < N * N; ++i)
+    {
+        const int2 o = int2(i % N, i / N) - (SEARCH + 1);
+        if (any(abs(o) > SEARCH))
+            d[i] = load_depth(source + o);
+    }
 
     // Take the motion from the closest texel of this surface that has nothing nearer around it.
     float best = 1e30;

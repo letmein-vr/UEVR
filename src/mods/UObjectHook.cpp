@@ -3360,7 +3360,12 @@ void UObjectHook::tick_attachments(Rotator<float>* view_rotation, const float wo
 
     const auto adjusted_world_to_meters = world_to_meters * vr->get_world_scale();
 
-    const auto view_quat_inverse_flat = utility::math::flatten(view_quat_inverse);
+    // Hands and the HMD origin go in the same base the stereo pass renders with
+    // (FFakeStereoRenderingHook: vqi_norm, flattened only when decoupled pitch is on).
+    // An always-flat base put the hands upright in world space while the view was
+    // tilted (game camera pitch/roll with decoupled pitch off, e.g. Cronos wall walking).
+    // With decoupled pitch on this is the same flattened rotation as before.
+    const auto view_quat_inverse_flat = vqi_norm;
     const auto offset1 = quat_converter * (glm::normalize(view_quat_inverse_flat) * (pos * adjusted_world_to_meters));
 
     // World places stay in double: kilometres from a big map's origin a float knows them to half a millimetre only, and

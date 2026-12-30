@@ -19,6 +19,15 @@
 namespace vrmod {
 class AFWObjectMotion {
 public:
+    // MotionTiles and SpreadTiles of this frame, done already by AFWEarlyVelocity: layers of tiles in two buffers.
+    struct EarlyTiles {
+        ID3D12Resource* moving{}; // null = not done
+        ID3D12Resource* spread{};
+        uint32_t tiles_x{};
+        uint32_t tiles_y{};
+        uint32_t pitch{};
+    };
+
     struct Input {
         uint32_t eye{};
         const TextureDesc* depth{};    // R32 depth, with or without stencil
@@ -34,7 +43,66 @@ public:
         float other_jitter[2]{};
         float motion_scale[2]{}; // motion vector -> pixels of the motion vector texture
         CameraDataMVCorrection camera{};
+        EarlyTiles early{};
     };
+
+    struct Constants {
+        float mv_size[2];
+        float in_size[2];
+        float jitter[2];
+        float mv_to_uv[2];
+        glm::mat4 clip_to_prev_view; // stored by rows
+        glm::mat4 prev_view_to_clip;
+        glm::mat4 prev_clip_to_view;
+        glm::mat4 prev_view_to_other;
+        glm::mat4 other_to_prev_view;
+        float other_size[2];
+        float other_jitter[2];
+        float near_plane;
+        float padding[3];
+        glm::mat4 history_to_prev_view;
+        glm::mat4 prev_view_to_clip_now;
+        glm::mat4 history_turn;
+        glm::mat4 other_now_to_prev_view;
+    };
+
+    // The part of the constants that comes from the cameras, and the space of the motion. False = no previous frame yet.
+    static bool camera_constants(const CameraDataMVCorrection& camera, bool has_other, uint32_t other_width, uint32_t other_height,
+        const float (&other_jitter)[2], Constants& constants)
+    {
+        const glm::dmat4 view_to_clip{camera.srcViewToClipMatrix};
+        const glm::dmat4 prev_view_to_clip{camera.srcViewToClipMatrixPrev};
+        const glm::dmat4 prev_view_to_world{camera.srcViewToWorldMatrixPrev};
+        const glm::dmat4 world_to_prev_view = glm::inverse(prev_view_to_world);
+        const glm::mat4 clip_to_prev_view{world_to_prev_view * glm::dmat4{camera.srcViewToWorldMatrix} * glm::inverse(view_to_clip)};
+        const glm::mat4 prev_clip_to_view{glm::inverse(prev_view_to_clip)};
+        if (!finite(clip_to_prev_view) || !finite(prev_clip_to_view)) {
+            return false;
+        }
+
+        if (has_other) {
+            const glm::mat4 to_other{glm::dmat4{camera.destViewToClipMatrix} * glm::inverse(glm::dmat4{camera.destViewToWorldMatrix}) *
+                                     prev_view_to_world};
+            const glm::mat4 from_other{world_to_prev_view * glm::dmat4{camera.destViewToWorldMatrixPrev} *
+                                       glm::inverse(glm::dmat4{camera.destViewToClipMatrixPrev})};
+            const glm::mat4 from_other_now{glm::inverse(glm::dmat4{to_other})};
+            if (finite(to_other) && finite(from_other) && finite(from_other_now)) {
+                constants.prev_view_to_other = glm::transpose(to_other);
+                constants.other_to_prev_view = glm::transpose(from_other);
+                constants.other_now_to_prev_view = glm::transpose(from_other_now);
+                constants.other_size[0] = (float)other_width;
+                constants.other_size[1] = (float)other_height;
+                constants.other_jitter[0] = other_jitter[0];
+                constants.other_jitter[1] = other_jitter[1];
+            }
+        }
+
+        constants.clip_to_prev_view = glm::transpose(clip_to_prev_view);
+        constants.prev_view_to_clip = glm::transpose(camera.srcViewToClipMatrixPrev);
+        constants.prev_clip_to_view = glm::transpose(prev_clip_to_view);
+        constants.near_plane = camera.srcViewToClipMatrix[3][2];
+        return constants.near_plane > 0.0f;
+    }
 
     // How near things in the other eye's previous frame moved since, for the gap fill. Tiles of TILE rendered pixels.
     struct HistoryMotion {
@@ -96,18 +164,6 @@ public:
 
         Constants constants{};
 
-        const glm::dmat4 view_to_clip{in.camera.srcViewToClipMatrix};
-        const glm::dmat4 prev_view_to_clip{in.camera.srcViewToClipMatrixPrev};
-        const glm::dmat4 prev_view_to_world{in.camera.srcViewToWorldMatrixPrev};
-        const glm::dmat4 world_to_prev_view = glm::inverse(prev_view_to_world);
-        const glm::mat4 clip_to_prev_view{world_to_prev_view * glm::dmat4{in.camera.srcViewToWorldMatrix} * glm::inverse(view_to_clip)};
-        const glm::mat4 prev_clip_to_view{glm::inverse(prev_view_to_clip)};
-        for (int i = 0; i < 16; ++i) {
-            if (!std::isfinite(glm::value_ptr(clip_to_prev_view)[i]) || !std::isfinite(glm::value_ptr(prev_clip_to_view)[i])) {
-                return false; // no previous frame yet
-            }
-        }
-
         const auto same_kind = [](const TextureDesc* a, const TextureDesc* b) {
             if (a == nullptr || a->pTexture == nullptr) {
                 return false;
@@ -118,26 +174,8 @@ public:
         };
         const bool has_other = same_kind(in.other_depth, in.depth) && same_kind(in.other_velocity, in.velocity) && in.other_render_width != 0 &&
                                in.other_render_height != 0 && in.other_render_width <= depth_desc.Width && in.other_render_height <= depth_desc.Height;
-        if (has_other) {
-            const glm::mat4 to_other{glm::dmat4{in.camera.destViewToClipMatrix} *
-                                     glm::inverse(glm::dmat4{in.camera.destViewToWorldMatrix}) * prev_view_to_world};
-            const glm::mat4 from_other{world_to_prev_view * glm::dmat4{in.camera.destViewToWorldMatrixPrev} *
-                                       glm::inverse(glm::dmat4{in.camera.destViewToClipMatrixPrev})};
-            const glm::mat4 from_other_now{glm::inverse(glm::dmat4{to_other})};
-            bool valid = true;
-            for (int i = 0; i < 16; ++i) {
-                valid = valid && std::isfinite(glm::value_ptr(to_other)[i]) && std::isfinite(glm::value_ptr(from_other)[i]) &&
-                        std::isfinite(glm::value_ptr(from_other_now)[i]);
-            }
-            if (valid) {
-                constants.prev_view_to_other = glm::transpose(to_other);
-                constants.other_to_prev_view = glm::transpose(from_other);
-                constants.other_now_to_prev_view = glm::transpose(from_other_now);
-                constants.other_size[0] = (float)in.other_render_width;
-                constants.other_size[1] = (float)in.other_render_height;
-                constants.other_jitter[0] = in.other_jitter[0];
-                constants.other_jitter[1] = in.other_jitter[1];
-            }
+        if (!camera_constants(in.camera, has_other, in.other_render_width, in.other_render_height, in.other_jitter, constants)) {
+            return false;
         }
 
         // The motion vectors may be at the input size: the rendered part of the texture.
@@ -155,13 +193,6 @@ public:
         constants.jitter[1] = in.jitter[1];
         constants.mv_to_uv[0] = in.motion_scale[0] / constants.mv_size[0];
         constants.mv_to_uv[1] = in.motion_scale[1] / constants.mv_size[1];
-        constants.clip_to_prev_view = glm::transpose(clip_to_prev_view);
-        constants.prev_view_to_clip = glm::transpose(in.camera.srcViewToClipMatrixPrev);
-        constants.prev_clip_to_view = glm::transpose(prev_clip_to_view);
-        constants.near_plane = in.camera.srcViewToClipMatrix[3][2];
-        if (!(constants.near_plane > 0.0f)) {
-            return false;
-        }
 
         if (m_fix_pso == nullptr && !setup(renderer->GetDevice())) {
             m_failed = true;
@@ -195,16 +226,22 @@ public:
             {has_other ? in.other_velocity->pTexture : nullptr, DXGI_FORMAT_R16G16B16A16_UNORM},
         }};
         auto& t = frame.tiles;
+        const bool early = in.early.moving != nullptr && in.early.tiles_x == tiles_x && in.early.tiles_y == tiles_y;
+        if (early) {
+            copy_tiles(cmd_list, in.early, {&t[LAST], &t[BEFORE], &t[STILL]}, {&t[SPREAD_BEFORE], &t[STILL_MOTION], &t[SPREAD_TURN], &t[STILL_TURN]});
+        }
         begin(cmd_list);
-        run(renderer, cmd_list, m_tiles_pso.Get(), constants, inputs, {}, nullptr, {&t[LAST], &t[BEFORE], &t[STILL]}, tiles_x, tiles_y);
-        run(renderer, cmd_list, m_spread_pso.Get(), constants, inputs, {&t[LAST], &t[BEFORE], &t[STILL]}, nullptr,
-            {&t[SPREAD_BEFORE], &t[STILL_MOTION], &t[SPREAD_TURN], &t[STILL_TURN]}, tiles_x, tiles_y);
+        if (!early) {
+            run(renderer, cmd_list, m_tiles_pso.Get(), constants, inputs, {}, nullptr, {&t[LAST], &t[BEFORE], &t[STILL]}, tiles_x, tiles_y);
+            run(renderer, cmd_list, m_spread_pso.Get(), constants, inputs, {&t[LAST], &t[BEFORE], &t[STILL]}, nullptr,
+                {&t[SPREAD_BEFORE], &t[STILL_MOTION], &t[SPREAD_TURN], &t[STILL_TURN]}, tiles_x, tiles_y);
+        }
         run(renderer, cmd_list, m_fix_pso.Get(), constants, inputs,
             {&t[LAST], &t[BEFORE], &t[STILL], &t[SPREAD_BEFORE], &t[SPREAD_TURN], &t[STILL_MOTION], &t[STILL_TURN]}, in.motion_vectors, {},
             (uint32_t)constants.mv_size[0], (uint32_t)constants.mv_size[1]);
 
         frame.constants = constants;
-        frame.space_to_world = prev_view_to_world;
+        frame.space_to_world = glm::dmat4{in.camera.srcViewToWorldMatrixPrev};
         frame.serial = m_serial;
 
         if (!m_logged) {
@@ -252,7 +289,7 @@ public:
         constants.prev_view_to_clip_now = glm::transpose(space_to_clip);
         constants.history_turn = glm::transpose(glm::mat4{world_to_space * before.space_to_world});
         begin(cmd_list);
-        run(renderer, cmd_list, m_history_pso.Get(), constants, {}, {&now.tiles[LAST], nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        run(renderer, cmd_list, m_history_pso.Get(), constants, {}, {&now.tiles[LAST], nullptr, nullptr, nullptr, nullptr, &before.tiles[STILL_MOTION], nullptr,
             &before.tiles[LAST], &before.tiles[STILL]}, nullptr, {&m_history[0], &m_history[1]}, tiles_x, tiles_y);
 
         out.moved = &m_history[0];
@@ -269,25 +306,53 @@ public:
     static constexpr uint32_t TILE = 8; // as in the shader
 
 private:
-    struct Constants {
-        float mv_size[2];
-        float in_size[2];
-        float jitter[2];
-        float mv_to_uv[2];
-        glm::mat4 clip_to_prev_view; // stored by rows
-        glm::mat4 prev_view_to_clip;
-        glm::mat4 prev_clip_to_view;
-        glm::mat4 prev_view_to_other;
-        glm::mat4 other_to_prev_view;
-        float other_size[2];
-        float other_jitter[2];
-        float near_plane;
-        float padding[3];
-        glm::mat4 history_to_prev_view;
-        glm::mat4 prev_view_to_clip_now;
-        glm::mat4 history_turn;
-        glm::mat4 other_now_to_prev_view;
-    };
+    static bool finite(const glm::mat4& m) {
+        for (int i = 0; i < 16; ++i) {
+            if (!std::isfinite(glm::value_ptr(m)[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void copy_tiles(ID3D12GraphicsCommandList* cmd_list, const EarlyTiles& early, const std::array<const TextureDesc*, 3>& moving,
+        const std::array<const TextureDesc*, 4>& spread)
+    {
+        std::array<D3D12_RESOURCE_BARRIER, 7> barriers{};
+        uint32_t num = 0;
+        const auto add = [&](const TextureDesc* texture) {
+            auto& barrier = barriers[num++];
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {texture->pTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, texture->initialState, D3D12_RESOURCE_STATE_COPY_DEST};
+        };
+        for (const auto* texture : moving) {
+            add(texture);
+        }
+        for (const auto* texture : spread) {
+            add(texture);
+        }
+        cmd_list->ResourceBarrier(num, barriers.data());
+
+        const auto copy = [&](ID3D12Resource* from, size_t layer, const TextureDesc* to) {
+            D3D12_TEXTURE_COPY_LOCATION source{from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            source.PlacedFootprint.Offset = (UINT64)layer * early.tiles_y * early.pitch;
+            source.PlacedFootprint.Footprint = {DXGI_FORMAT_R16G16B16A16_FLOAT, early.tiles_x, early.tiles_y, 1, early.pitch};
+            D3D12_TEXTURE_COPY_LOCATION target{to->pTexture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            target.SubresourceIndex = 0;
+            cmd_list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
+        };
+        for (size_t i = 0; i < moving.size(); ++i) {
+            copy(early.moving, i, moving[i]);
+        }
+        for (size_t i = 0; i < spread.size(); ++i) {
+            copy(early.spread, i, spread[i]);
+        }
+
+        for (auto& barrier : barriers) {
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        }
+        cmd_list->ResourceBarrier(num, barriers.data());
+    }
 
     void begin(ID3D12GraphicsCommandList* cmd_list) {
         ID3D12DescriptorHeap* heaps[] = {m_heap.Get()};

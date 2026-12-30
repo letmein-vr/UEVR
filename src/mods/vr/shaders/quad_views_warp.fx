@@ -1,6 +1,6 @@
 // The frame warp for quad views: one eye is drawn a frame, and the other eye's outer and inner view are made here from
 // A, that eye's own last picture, and B, the picture just drawn for the other eye, with the depth of both. See FrameWarp.hpp.
-// The method is the "accepted" reconstruction of the Black Ops 3 mod (afw_warp.cpp): a coarse mesh of each source is drawn from
+// The method is a reconstruction by meshes: a coarse mesh of each source is drawn from
 // the new place and says roughly where in the source each pixel comes from; every pixel then solves for the exact place itself.
 #define WarpRS \
 "RootFlags(DENY_HULL_SHADER_ROOT_ACCESS | DENY_DOMAIN_SHADER_ROOT_ACCESS | DENY_GEOMETRY_SHADER_ROOT_ACCESS),"\

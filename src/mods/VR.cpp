@@ -12,6 +12,7 @@
 #include <fstream>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <cwctype>
 #include <filesystem>
 #include <iomanip>
@@ -76,7 +77,6 @@
 #include "vr/FrameArrivalWatch.hpp"
 #include "vr/FrameParts.hpp"
 #include "vr/ThreadTimes.hpp"
-#include "vr/UploadMemory.hpp"
 #include "vr/QuestChecks.hpp"
 #include "vr/RainPicture.hpp"
 #include "vr/SpareMemory.hpp"
@@ -85,6 +85,7 @@
 #include "vr/StallWatch.hpp"
 #include "vr/BusyWatch.hpp"
 #include "vr/GameQueue.hpp"
+#include "vr/UploadMemory.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -160,6 +161,9 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
         }
         RHIThreadID = std::this_thread::get_id();
         auto render_frame_count = vr->get_render_frame_count();
+        if (depth) {
+            vr->get_afw_early_velocity().check_depth(depth, render_frame_count);
+        }
         EyeIndex nEye = (render_frame_count % 2 == 0) ? EyeLeft : EyeRight;
         EyeIndex nEyeOther = (render_frame_count % 2 == 0) ? EyeRight : EyeLeft;
         if (render_frame_count - vr->last_dlss_frame_count > 2)
@@ -232,6 +236,7 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                         input.motion_scale[0] = mvScale[0];
                         input.motion_scale[1] = mvScale[1];
                         input.camera = vr->cameraDataForMV[nEye];
+                        input.early = vr->get_afw_early_velocity().tiles(nEye, render_frame_count);
                         object_motion.evaluate(vr->d3d12Renderer, InCmdList, input);
                     }
                     vr->d3d12Renderer->Copy(InCmdList, vr->motionVectorsDesc[nEye], vr->rawMVDesc[nEye]);
@@ -285,7 +290,17 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
     // Unless there's no RHISubmissionThread
     auto threadID = std::this_thread::get_id();
     bool isRHIThread = RHIThreadID == threadID;
-    static bool skip = false;
+    static thread_local bool skip = false; // our own barriers
+    if (auto& pass_recorder = vr->get_pass_recorder(); pass_recorder.active() && !skip) {
+        skip = true;
+        for (UINT i = 0; i < NumBarriers; i++) {
+            if (pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && pBarriers[i].Transition.pResource != nullptr) {
+                pass_recorder.on_barrier(g_framework->get_d3d12_hook()->get_device(), This, pBarriers[i], vr->renderSize[0], vr->renderSize[1],
+                    vr->get_render_frame_count(), vr->is_afw_recording(), vrmod::ComputeState::get().work());
+            }
+        }
+        skip = false;
+    }
     if (!vr->is_using_afw() || skip)
         return;
     static int lastRHIThreadFoundFrame = 0;
@@ -296,6 +311,15 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
     auto render_frame_count = vr->get_render_frame_count();
     EyeIndex nEye = (render_frame_count % 2 == 0) ? EyeLeft : EyeRight;
     bool isNeverDLSS = vr->is_never_dlss();
+    // Lumen's front layer translucency normals (Townfall) have the velocity texture's format, size and transitions, and
+    // replaced it in half of the frames. UE5 always creates the velocity texture with UAV access and those normals never:
+    // while matches with UAV access show up, ones without it are something else. Without any, everything is taken as before.
+    static std::atomic<int> lastUAVVelocityFrame{-1000};
+    auto& early_velocity = vr->get_afw_early_velocity();
+    const bool fix_early = vr->is_afw_early_velocity_enabled() && vr->is_ghosting_fix_enabled() && vr->renderSize[0] != 0;
+    const D3D12_RESOURCE_BARRIER* velocityBarrier = nullptr;
+    const D3D12_RESOURCE_BARRIER* finishedVelocity = nullptr;
+    bool velocity_read = false;
     for (int i = 0; i < NumBarriers; i++) {
         auto& barrier = pBarriers[i];
         if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !barrier.Transition.pResource || 
@@ -303,12 +327,42 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
             vr->rawMVDesc[nEye].pTexture == barrier.Transition.pResource)
             continue;
         auto desc = barrier.Transition.pResource->GetDesc();
+        if (fix_early && desc.Width == vr->renderSize[0] && desc.Height == vr->renderSize[1]) {
+            if (vrmod::AFWEarlyVelocity::is_depth(desc)) {
+                skip = true;
+                early_velocity.on_depth(g_framework->get_d3d12_hook()->get_device(), This, barrier, nEye, render_frame_count);
+                skip = false;
+                continue;
+            }
+            if (desc.Format == DXGI_FORMAT_R16G16B16A16_UNORM) {
+                if ((barrier.Transition.StateAfter & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) != 0) {
+                    skip = true;
+                    early_velocity.on_velocity_written(This, barrier, render_frame_count);
+                    skip = false;
+                } else if ((barrier.Transition.StateBefore & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) != 0) {
+                    finishedVelocity = &barrier;
+                } else if (early_velocity.on_velocity_read(This, barrier, render_frame_count)) {
+                    velocity_read = barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+                    continue; // copied already, before it was fixed
+                }
+            }
+        }
         if (desc.Format == DXGI_FORMAT_R16G16B16A16_UNORM) {
             if ((barrier.Transition.StateAfter & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
                 (barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET || barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)) {
                 if ((desc.Width == vr->renderSize[0] || vr->renderSize[0] == 0) &&
                     (desc.Height == vr->renderSize[1] || vr->renderSize[1] == 0)) {
-                    velocityCandidate = barrier.Transition.pResource;
+                    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+                        lastUAVVelocityFrame.store(render_frame_count, std::memory_order_relaxed);
+                        velocityCandidate = barrier.Transition.pResource;
+                        velocityBarrier = &barrier;
+                    } else if (static_cast<uint32_t>(render_frame_count - lastUAVVelocityFrame.load(std::memory_order_relaxed)) > 100) {
+                        velocityCandidate = barrier.Transition.pResource;
+                        velocityBarrier = &barrier;
+                    } else {
+                        SPDLOG_INFO_ONCE("[AFW] Ignoring a texture that only looks like the velocity texture ({}x{}, no UAV access)",
+                            desc.Width, desc.Height);
+                    }
                 }
             }
         } else if (isNeverDLSS && desc.Format == DXGI_FORMAT_R16G16_FLOAT) {
@@ -322,6 +376,11 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
                 }
             }
         }
+    }
+    if (fix_early && finishedVelocity != nullptr) {
+        skip = true;
+        early_velocity.put_back(This, *finishedVelocity, render_frame_count); // before it is copied below
+        skip = false;
     }
     if (velocityCandidate || motionVectorsCandidate) {
         if (isRHIThread)
@@ -369,6 +428,9 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
                 skip = true;
                 vr->d3d12Renderer->Copy(This, vr->rawVelocityDesc[nEye], entry->desc);
                 skip = false;
+                if (fix_early) {
+                    early_velocity.on_velocity(This, *velocityBarrier, render_frame_count);
+                }
             }
             if (motionVectorsCandidate) {
                 auto desc = motionVectorsCandidate->GetDesc();
@@ -387,6 +449,38 @@ void WINAPI hk_ID3D12GraphicsCommandList_ResourceBarrier(ID3D12GraphicsCommandLi
                 }
             }
         }
+    }
+    if (fix_early) {
+        // Written and read in ways the copy above does not look for.
+        if (finishedVelocity != nullptr && velocityBarrier == nullptr &&
+            early_velocity.is_velocity(finishedVelocity->Transition.pResource, render_frame_count)) {
+            early_velocity.on_velocity(This, *finishedVelocity, render_frame_count);
+        }
+        skip = true;
+        auto& recorder = vr->get_pass_recorder();
+        const bool recording = recorder.active();
+        const bool fixed_now = early_velocity.run(g_framework->get_d3d12_hook()->get_device(), This, render_frame_count, [&]() -> std::optional<vrmod::AFWEarlyVelocity::Input> {
+            // The size and jitter of the frame before were noted at its upscaler, this frame's come later than here.
+            const auto& other = vr->afw_rendered_depth[nEye == EyeLeft ? EyeRight : EyeLeft];
+            if (!vr->is_hmd_active() || vr->afw_resolution_change_skip_frames > 0 || other.width == 0) {
+                return std::nullopt;
+            }
+            vr->update_camera_data(render_frame_count);
+            const auto jitter_sign = vr->get_afw_edge_depth() == VR::AFW_EDGE_DEPTH_REVERSED ? -1.0f : 1.0f;
+            vrmod::AFWEarlyVelocity::Input input{};
+            input.eye = nEye;
+            input.render_width = input.other_render_width = other.width;
+            input.render_height = input.other_render_height = other.height;
+            input.other_jitter[0] = other.jitter[0] * jitter_sign;
+            input.other_jitter[1] = other.jitter[1] * jitter_sign;
+            input.camera = vr->cameraDataForMV[nEye];
+            return input;
+        });
+        if (recording && (fixed_now || velocity_read)) {
+            recorder.snapshot(g_framework->get_d3d12_hook()->get_device(), This, early_velocity.velocity(), early_velocity.velocity_state(),
+                render_frame_count, vrmod::ComputeState::get().work(), fixed_now ? "FIXED" : "READ");
+        }
+        skip = false;
     }
 }
 
@@ -3323,6 +3417,7 @@ void VR::initialize_afw() try {
             ClearDepthStencilView_Hook = std::move(result.value());
         }
     }
+    vrmod::ComputeState::get().install(cmdList); // without it only the Lumen noise fix stays off
     //*(uintptr_t*)&ptrResourceBarrier = hookVtable(cmdList, 26, hk_ID3D12GraphicsCommandList_ResourceBarrier);
     //*(uintptr_t*)&ptrClearDepthStencilView = hookVtable(cmdList, 47, hk_ID3D12GraphicsCommandList_ClearDepthStencilView);
     d3d12Renderer->EndCommandList(0);
@@ -5435,6 +5530,10 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     uevr::swgr_letterbox::update(m_compatibility_swgr_letterboxing->value(),
         letterbox_runtime && letterbox_runtime->loaded && is_hmd_active() && !m_disable_vr &&
         is_using_native_stereo() && !is_using_2d_screen() && !is_splitscreen_compatibility_enabled());
+
+    if (g_framework->is_dx12() && stalker2_native_fix_requires_same_pass_cached()) {
+        vrmod::UploadMemory::get().update(m_stalker2_keep_upload_memory->value());
+    }
 
     const auto now = std::chrono::steady_clock::now();
     const auto previous_engine_tick = m_last_engine_tick.load(std::memory_order_relaxed);
@@ -8258,15 +8357,21 @@ void VR::update_action_states(bool from_stalled_xinput) {
         actively_using_controller = true;
     }
 
-    // Held still without a button they stay in use, or the gun would leave the hand for the game's own animation. Only a button
-    // takes them up again after that, so a gamepad beside them is left alone.
-    for (int hand = 0; hand < 2; ++hand) {
-        const int index = hand == 0 ? get_left_controller_index() : get_right_controller_index();
-        if (index < 0 || !is_using_controllers()) { continue; }
-        const auto pose = get_transform(index, true);
-        const auto turn = glm::normalize(glm::quat_cast(glm::extractMatrixRotation(pose)));
-        if (m_held_controllers[hand].moved({pose[3].x, pose[3].y, pose[3].z}, {turn.x, turn.y, turn.z, turn.w})) {
-            m_last_controller_update = std::chrono::steady_clock::now();
+    // Aiming for a while without pressing anything is still using the controllers. Movement only keeps them in use, it never
+    // brings them back: one that is put down while playing on a gamepad must not take the aim over again when it is bumped.
+    if (m_controller_movement_is_activity->value() && is_using_controllers()) {
+        const int hands[]{get_left_controller_index(), get_right_controller_index()};
+
+        for (size_t hand = 0; hand < std::size(hands); ++hand) {
+            if (hands[hand] < 0) {
+                continue;
+            }
+
+            const auto transform = get_transform(hands[hand]);
+
+            if (m_controller_movement.update(hand, glm::vec3{transform[3]}, glm::quat{glm::extractMatrixRotation(transform)})) {
+                m_last_controller_update = std::chrono::steady_clock::now();
+            }
         }
     }
 
@@ -9016,7 +9121,7 @@ void VR::on_frame() {
                             spdlog::info("[WaitApart] now {}: {}; so far {} waits on its own thread, {} taken back", value != 0, native_openxr_wait_only_status(), handoff.worker_waits(), handoff.cooperative_waits());
                         }
                     }
-                    if (name == "keep_upload") { uevr::quad_views::UploadMemory::g_keep.store(value != 0); }
+                    if (name == "keep_upload") { m_stalker2_keep_upload_memory->value() = value != 0; }
                     if (name == "skip_rain") { uevr::quad_views::RainPicture::g_skip.store(value != 0); }
                     if (name == "keep_memory") { uevr::quad_views::SpareMemory::g_keep.store(value != 0); }
                     if (name == "memory_report") { uevr::quad_views::SpareMemory::report(); }
@@ -9155,6 +9260,7 @@ glm::mat4 to_reverseZ(const glm::mat4& proj) {
 }
 
 void VR::update_camera_data(int frame_count) {
+    std::scoped_lock camera_lock{camera_data_mtx};
 
     if (last_update_camera_data_frame_count < frame_count || last_update_camera_data_frame_count > (frame_count + 100)) {
         last_update_camera_data_frame_count = frame_count;
@@ -9420,6 +9526,7 @@ void VR::on_present() {
 
     update_camera_data(m_render_frame_count);
     uevr::quad_views::FrameParts::get().present_in(uint32_t(m_render_frame_count));
+    vrmod::ComputeState::get().set_enabled(is_using_afw() && is_afw_early_velocity_enabled() && is_ghosting_fix_enabled());
 
     // From before the wait for the headset until UEVR's copies are submitted, in every rendering method.
     const bool hold_game_queue = g_framework->is_dx12();
@@ -9826,10 +9933,31 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
         }
 
+        if (g_framework->is_dx12() && FrameworkConfig::get()->is_advanced_mode()) {
+            if (ImGui::Button("Record Passes")) {
+                const bool afw = is_using_afw();
+                m_d3d12.m_pass_recorder.request(!afw, is_ghosting_fix_enabled(), Framework::get_persistent_dir("afw_recording"));
+                if (afw) {
+                    m_d3d12.m_afw_recorder.request(1);
+                }
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted(m_d3d12.m_pass_recorder.status());
+            ImGui::TextWrapped("Saves the game's intermediate pictures of a few frames (up to 4 GB), for finding rendering errors.");
+        }
+
         if (is_using_afw_without_api_check()) {
             if (g_framework->is_dx12()) {
                 ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
                 if (ImGui::TreeNode("Alternate Frame Warping")) {
+                    m_afw_warp_engine->draw("Warp Engine");
+                    if (m_afw_warp_engine->value() == AFW_WARP_ENGINE_UEVR) {
+                        if (m_afw_edge_depth->value() == AFW_EDGE_DEPTH_OFF || !is_ghosting_fix_enabled()) {
+                            ImGui::TextWrapped("The UEVR warp needs Edge Depth and Ghosting Fix. PureDark is used until both are on.");
+                        } else {
+                            ImGui::TextWrapped("Framewarp Mode, Shading Rate and Clear Before Framewarp only apply to PureDark.");
+                        }
+                    }
                     m_framewarp_mode->draw("Framewarp Mode");
                     if (is_no_dlss()) {
                         ImGui::TextWrapped("No DLSS instance detected, are you sure you have turned on DLSS in-game?");
@@ -9857,6 +9985,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     if (is_ghosting_fix_enabled()) {
                         m_fix_object_motion_vector->draw("Fix Object Motion Vector");
                         m_fix_object_motion_range->draw("Fix Object Motion Rnage");
+                        if (is_fix_object_motion_vector() && m_afw_edge_depth->value() != AFW_EDGE_DEPTH_OFF) {
+                            m_afw_early_velocity->draw("Fix Lumen Noise");
+                            ImGui::TextWrapped("Less grain in the light on hands and weapons while you move.");
+                        }
                         if (is_fix_object_motion_vector() && !rawVelocityDesc[0].pTexture) {
                             ImGui::TextWrapped("No UE Velocity Buffer found, can't use the object motion vector fix.");
                         } else {
@@ -9919,6 +10051,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         }
         if (m_ghosting_fix->value()) {
             ImGui::Indent();
+            m_share_exposure->draw("Same Exposure For Both Eyes");
+            ImGui::TextWrapped(
+                "For games with automatic exposure where one eye is brighter than the other, or AFW shows brightness edges close to "
+                "objects. UE5 only; does nothing if the engine's exposure pointer is not found.");
             m_ghosting_fix_bootstrap_view_states->draw("Bootstrap Separate View States");
             ImGui::TextWrapped(
                 "Default is remap-only for safety. Enable bootstrap only if Ghosting Fix stays inactive/"
@@ -10012,6 +10148,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_lens_mask_size->draw("Visible Circle Size (%)");
                 ImGui::TextWrapped("For Single-Pass Stereo; quad views gain nothing from it. The corners your headset never shows are not drawn. The shape comes from the headset. If it gives none, a circle is used: make it larger if you see black corners or a bright rim.");
                 m_count_view_draws->draw("Log Draw Calls per View");
+                m_stalker2_keep_upload_memory->draw("Stalker 2: Keep Upload Memory");
+                ImGui::TextWrapped("The game frees upload memory after 20 unused frames and creates it again when it streams. This keeps it while more than 3 GB of memory are free, and gives it back below 1.5 GB. Uses system memory, not video memory.");
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");
                 ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix and OpenXR double-wide only. Requires a validated render/RHI transaction; otherwise retains the existing path. Owned pair reuse is bounded to three frames/100 ms and costs additional GPU memory/bandwidth.");
                 m_stalker2_sharpen_priority->draw("Experimental Stalker 2 Sharpening Priority");
@@ -10775,6 +10913,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         ImGui::Checkbox("Stereo Emulation Mode", &m_stereo_emulation_mode);
         ImGui::Checkbox("Wait for Present", &m_wait_for_present);
         m_controllers_allowed->draw("Controllers allowed");
+        m_controller_movement_is_activity->draw("Moving controllers count as used");
         ImGui::Checkbox("Controller test mode", &m_controller_test_mode);
         m_show_fps->draw("Show FPS");
         m_show_statistics->draw("Show Engine Statistics");

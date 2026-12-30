@@ -23,7 +23,6 @@
 #include "vr/DlssPreset.hpp"
 #include "vr/SpeedTest.hpp"
 #include "vr/WarpChoice.hpp"
-#include "vr/HeldController.hpp"
 #include "vr/runtimes/OpenVR.hpp"
 #include "vr/runtimes/OpenXR.hpp"
 
@@ -47,6 +46,7 @@
 
 #include "PDAFWPlugin.h"
 
+#include "vr/ControllerMovement.hpp"
 #include "vr/UpscaleHelper.hpp"
 
 class VR : public Mod {
@@ -74,7 +74,18 @@ public:
     };
     RenderedDepth afw_rendered_depth[2]{};
     vrmod::AFWObjectMotion& get_afw_object_motion() { return m_d3d12.m_afw_object_motion; }
+    vrmod::AFWEarlyVelocity& get_afw_early_velocity() { return m_d3d12.m_afw_early_velocity; }
+    vrmod::PassRecorder& get_pass_recorder() { return m_d3d12.m_pass_recorder; }
+    bool is_afw_recording() const { return m_d3d12.m_afw_recorder.is_recording(); }
+    bool is_afw_early_velocity_enabled() const {
+        return m_afw_early_velocity->value() && m_fix_object_motion_vector->value() && m_afw_edge_depth->value() != AFW_EDGE_DEPTH_OFF;
+    }
     int32_t get_afw_edge_depth() const { return m_afw_edge_depth->value(); }
+
+    enum AFWWarpEngine : int32_t {
+        AFW_WARP_ENGINE_PUREDARK = 0,
+        AFW_WARP_ENGINE_UEVR = 1,
+    };
 
     enum AFWEdgeDepthMode : int32_t {
         AFW_EDGE_DEPTH_OFF = 0,
@@ -121,6 +132,7 @@ public:
 
     glm::dvec3 camera_data_origin{}; // the one cameraData and cameraDataForMV are relative to
     int last_update_camera_data_frame_count = 0;
+    std::mutex camera_data_mtx{}; // update_camera_data comes from whichever thread records the frame
     void update_camera_data(int frame_count);
 
     // Installs the frame warp plugin + D3D12/NGX hooks. Called at init when AFW is
@@ -1017,6 +1029,10 @@ public:
             !is_stereo_emulation_enabled();
     }
 
+    bool is_sharing_exposure_between_eyes() const {
+        return m_share_exposure->value();
+    }
+
     bool is_ghosting_fix_bootstrap_enabled() const {
         return m_ghosting_fix_bootstrap_view_states->value();
     }
@@ -1426,7 +1442,7 @@ private:
     vr::VRInputValueHandle_t m_right_joystick{};
 
     std::chrono::steady_clock::time_point m_last_controller_update{};
-    std::array<uevr::held_controller::Held, 2> m_held_controllers{};
+    vrmod::ControllerMovement m_controller_movement{};
     std::atomic<std::chrono::steady_clock::time_point> m_last_xinput_update{};
     std::atomic<std::chrono::steady_clock::time_point> m_last_xinput_spoof_sent{};
     std::chrono::steady_clock::time_point m_last_xinput_l3_r3_menu_open{};
@@ -1691,6 +1707,7 @@ private:
     const ModToggle::Ptr m_use_uint64{ModToggle::create(generate_name("AFW_UseUINT64"), false)};
     const ModToggle::Ptr m_clear_before_framewarp{ModToggle::create(generate_name("AFW_ClearBeforeFramewarp"), false)};
     const ModToggle::Ptr m_fix_object_motion_vector{ModToggle::create(generate_name("AFW_FixObjectMotionVector"), true)};
+    const ModToggle::Ptr m_afw_early_velocity{ModToggle::create(generate_name("AFW_FixLumenNoise"), true)};
     const ModSlider::Ptr m_fix_object_motion_range{ModSlider::create(generate_name("AFW_FixObjectMotionRange"), 0.0f, 10.0f, 3.0f)};
     const ModToggle::Ptr m_ultra_responsive{ModToggle::create(generate_name("AFW_UltraResponsive"), false)};
     const ModToggle::Ptr m_fix_moving_object_brightness_flickering{ModToggle::create(generate_name("AFW_FixMovingObjectBrightnessFlickering"), false)};
@@ -1701,6 +1718,13 @@ private:
             "On (reversed jitter, test)"
         },
         (int)AFW_EDGE_DEPTH_ON)
+    };
+    const ModCombo::Ptr m_afw_warp_engine{ModCombo::create(generate_name("AFW_WarpEngine"),
+        {
+            "PureDark",
+            "UEVR (test)"
+        },
+        (int)AFW_WARP_ENGINE_PUREDARK)
     };
     const ModToggle::Ptr m_enable_sharpening{ModToggle::create(generate_name("AFW_EnableSharpening"), false)};
     const ModSlider::Ptr m_sharpness{ModSlider::create(generate_name("AFW_Sharpness"), 0.0f, 1.0f, 0.6f)};
@@ -1866,12 +1890,14 @@ private:
     const ModSlider::Ptr m_depth_scale{ ModSlider::create(generate_name("DepthScale"), 0.01f, 1.0f, 1.0f) };
 
     const ModToggle::Ptr m_ghosting_fix{ ModToggle::create(generate_name("GhostingFix"), true) };
+    const ModToggle::Ptr m_share_exposure{ ModToggle::create(generate_name("ShareExposureBetweenEyes"), false) };
     const ModToggle::Ptr m_ghosting_fix_bootstrap_view_states{ ModToggle::create(generate_name("GhostingFixBootstrapViewStates"), false) };
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
     // Stalker 2, plain Native Stereo (Native Fix off): construct the right-eye view as eSSP_PRIMARY so the
     // renderer does not take its SECONDARY-view sharing paths (black distortion, missing sun/GI, reflection artifacts).
+    const ModToggle::Ptr m_stalker2_keep_upload_memory{ ModToggle::create(generate_name("Stalker2KeepUploadMemory"), true) };
     const ModToggle::Ptr m_stalker2_native_stereo_primary_right_eye{ ModToggle::create(generate_name("Stalker2NativeStereoPrimaryRightEye"), true) };
     // Eye-tracked quad views (QuadViews.hpp). Refuses to start until everything it needs is ready.
     const ModToggle::Ptr m_steady_camera{ ModToggle::create(generate_name("SteadyCamera"), true) }; // SteadyCamera.hpp
@@ -2222,6 +2248,7 @@ public:
             *m_custom_z_near_enabled,
             *m_ghosting_fix,
             *m_ghosting_fix_bootstrap_view_states,
+            *m_share_exposure,
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,
@@ -2243,6 +2270,7 @@ public:
             *m_lens_mask,
             *m_lens_mask_size,
             *m_count_view_draws,
+            *m_stalker2_keep_upload_memory,
             *m_stalker2_debug_swap_eye_rects,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,
@@ -2289,6 +2317,7 @@ public:
             *m_show_fps,
             *m_show_statistics,
             *m_controllers_allowed,
+            *m_controller_movement_is_activity,
             *m_lerp_camera_pitch,
             *m_lerp_camera_yaw,
             *m_lerp_camera_roll,
@@ -2296,10 +2325,12 @@ public:
             *m_sync_mode,
             *m_framewarp_mode,
             *m_fix_object_motion_vector,
+            *m_afw_early_velocity,
             *m_fix_object_motion_range,
             *m_ultra_responsive,
             *m_fix_moving_object_brightness_flickering,
             *m_afw_edge_depth,
+            *m_afw_warp_engine,
             *m_enable_sharpening,
             *m_sharpness,
             *m_framewarp_shading_rate
@@ -2311,6 +2342,7 @@ public:
 private:
     bool m_stereo_emulation_mode{false}; // not a good config option, just for debugging
     bool m_wait_for_present{true};
+    const ModToggle::Ptr m_controller_movement_is_activity{ ModToggle::create(generate_name("ControllerMovementIsActivity"), true) };
     const ModToggle::Ptr m_controllers_allowed{ ModToggle::create(generate_name("ControllersAllowed"), true) };
     bool m_controller_test_mode{false};
     std::atomic<float> m_game_fov{0.0f};

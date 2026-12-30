@@ -1,0 +1,37 @@
+diff --git a/src/sdk/UGameplayStatics.cpp b/src/sdk/UGameplayStatics.cpp
+index 7cb6b04..67020f5 100644
+--- a/src/sdk/UGameplayStatics.cpp
++++ b/src/sdk/UGameplayStatics.cpp
+@@ -543,7 +543,14 @@ UGameplayStatics* UGameplayStatics::get() {
+ }
+ 
+ sdk::UClass* UGameplayStatics::static_class() {
+-    return sdk::find_uobject<sdk::UClass>(L"Class /Script/Engine.GameplayStatics");
++    // One of the engine's own classes stays for good once it is there; asked several times a frame.
++    static std::atomic<sdk::UClass*> found{};
++    auto* result = found.load(std::memory_order_acquire);
++    if (result == nullptr) {
++        result = sdk::find_uobject<sdk::UClass>(L"Class /Script/Engine.GameplayStatics");
++        found.store(result, std::memory_order_release);
++    }
++    return result;
+ }
+ 
+ sdk::APlayerController* UGameplayStatics::get_player_controller(UObject* world_context, int32_t index) {
+diff --git a/src/sdk/UObjectArray.cpp b/src/sdk/UObjectArray.cpp
+index 4fb8478..1302f8b 100644
+--- a/src/sdk/UObjectArray.cpp
++++ b/src/sdk/UObjectArray.cpp
+@@ -506,7 +506,11 @@ std::optional<object_liveness::Observation> observe_uobject(const UObjectBase* o
+     const auto array = FUObjectArray::get();
+     if (!array) { return std::nullopt; }
+     const auto header = UObjectBase::published_header_layout();
+-    return object_liveness::observe_identity(discovery::process_memory(), reinterpret_cast<uintptr_t>(array),
++    // Asked many times a frame: a guarded copy instead of a system call for every field.
++    static const discovery::Memory object_memory{nullptr, [](void*, uintptr_t address, void* output, size_t size) {
++        return address >= 0x10000 && read_array_memory(nullptr, address, output, size);
++    }, discovery::process_memory().executable};
++    return object_liveness::observe_identity(object_memory, reinterpret_cast<uintptr_t>(array),
+         FUObjectArray::get_layout(), reinterpret_cast<uintptr_t>(object),
+         header->index, header->packed_index, header);
+ }

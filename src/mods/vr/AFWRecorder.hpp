@@ -62,7 +62,10 @@ public:
     }
 
     // Any thread.
-    void request() { m_requested = true; }
+    void request(uint32_t takes = NUM_TAKES) {
+        m_num_takes = takes;
+        m_requested = true;
+    }
     const char* status() const {
         switch (m_state.load()) {
         case State::COUNTDOWN: return "Starting in a few seconds, close the menu";
@@ -83,7 +86,7 @@ public:
             m_prepared = 0;
             m_start = now + std::chrono::seconds{8};
             m_state = State::COUNTDOWN;
-            spdlog::info("[AFW] Recorder: {} takes of {} frames to {}", NUM_TAKES, NUM_FRAMES, m_folder.string());
+            spdlog::info("[AFW] Recorder: {} takes of {} frames to {}", m_num_takes.load(), NUM_FRAMES, m_folder.string());
         }
 
         switch (m_state.load()) {
@@ -268,7 +271,7 @@ private:
 
         const auto done = ++m_takes_done;
         spdlog::info("[AFW] Recorder: take {} {}", done, ok ? "saved" : "FAILED to save");
-        if (!ok || done >= NUM_TAKES) {
+        if (!ok || done >= m_num_takes) {
             for (auto& frame : m_frames) {
                 frame = {};
             }
@@ -284,6 +287,7 @@ private:
     std::atomic<bool> m_requested{false};
     std::atomic<State> m_state{State::IDLE};
     std::atomic<uint32_t> m_takes_done{0};
+    std::atomic<uint32_t> m_num_takes{3};
     std::filesystem::path m_folder{};
     std::chrono::steady_clock::time_point m_start{};
     uint32_t m_prepared{};
