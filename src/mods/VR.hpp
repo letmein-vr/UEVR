@@ -865,6 +865,7 @@ public:
     bool is_native_stereo_array_ready() const;
 
     bool is_stalker2_native_fix_experiment_enabled() const;
+    bool is_steady_camera_enabled() const;
     bool is_stalker2_sharpen_priority_enabled() const {
         return m_stalker2_sharpen_priority->value() && is_stalker2_native_fix_experiment_enabled();
     }
@@ -1845,6 +1846,7 @@ private:
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
     // Stalker 2, plain Native Stereo (Native Fix off): construct the right-eye view as eSSP_PRIMARY so the
     // renderer does not take its SECONDARY-view sharing paths (black distortion, missing sun/GI, reflection artifacts).
+    const ModToggle::Ptr m_stalker2_steady_camera{ ModToggle::create(generate_name("Stalker2SteadyCamera"), true) }; // SteadyCamera.hpp
     const ModToggle::Ptr m_stalker2_keep_upload_memory{ ModToggle::create(generate_name("Stalker2KeepUploadMemory"), true) };
     const ModToggle::Ptr m_stalker2_native_stereo_primary_right_eye{ ModToggle::create(generate_name("Stalker2NativeStereoPrimaryRightEye"), true) };
     // DIAGNOSTIC (strip later): swap the eyes' x positions in the double-wide target (eyes appear swapped in the HMD).
@@ -2182,6 +2184,7 @@ public:
             *m_native_stereo_fix_preserve_secondary_pass,
             *m_stalker2_native_stereo_primary_right_eye,
             *m_stalker2_keep_upload_memory,
+            *m_stalker2_steady_camera,
             *m_stalker2_debug_swap_eye_rects,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,

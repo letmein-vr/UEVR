@@ -3070,6 +3070,12 @@ bool VR::should_force_native_stereo_fix_same_pass() const {
     return true;
 }
 
+// Stalker 2 only, and only while the head aims: the game's own camera is shown then.
+bool VR::is_steady_camera_enabled() const {
+    return is_stalker2_executable_cached() && m_stalker2_steady_camera->value() && is_headlocked_aim_enabled() &&
+        is_hmd_active() && !is_using_2d_screen();
+}
+
 bool VR::is_stalker2_native_fix_experiment_enabled() const {
     if (!m_stalker2_native_pair_experiment->value() || !is_native_stereo_fix_enabled() ||
         !g_framework || !g_framework->is_dx12()) { return false; }
@@ -10196,6 +10202,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
     }
 
     if (selected_page == PAGE_CAMERA) {
+        if (is_stalker2_executable_cached()) {
+            m_stalker2_steady_camera->draw("Stalker 2: Steady Camera");
+            ImGui::TextWrapped("The view no longer moves with the character's breathing, no longer sways while sprinting, and firing no longer turns it to the side. For the Hands mode of the VR mod (head aim); IK Arms have a steady camera of their own.");
+        }
+
         ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
         if (ImGui::TreeNode("Camera Freeze")) {
             float camera_offset[] = {m_camera_forward_offset->value(), m_camera_right_offset->value(), m_camera_up_offset->value()};

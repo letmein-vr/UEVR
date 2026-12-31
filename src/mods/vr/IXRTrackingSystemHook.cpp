@@ -25,6 +25,7 @@
 #include <sdk/FProperty.hpp>
 #include <sdk/FBoolProperty.hpp>
 #include <sdk/FObjectProperty.hpp>
+#include <sdk/FStructProperty.hpp>
 #include <sdk/ScriptRotator.hpp>
 #include <sdk/ScriptVector.hpp>
 #include <sdk/UGameplayStatics.hpp>
@@ -327,6 +328,32 @@ sdk::APawn* resolve_acknowledged_pawn_for_aim(sdk::APlayerController* controller
     }
 
     return controller->get_acknowledged_pawn();
+}
+
+// Stalker 2's own word on it: Pawn.Mesh.AnimScriptInstance.WeaponPushbackData.State, 0 while nothing is being fired.
+bool stalker2_gun_is_firing() {
+    const auto engine = sdk::UEngine::get();
+    const auto controller = engine != nullptr ? resolve_player_controller_for_aim(engine, engine->get_world()) : nullptr;
+    const auto pawn = controller != nullptr ? (sdk::UObject*)resolve_acknowledged_pawn_for_aim(controller) : nullptr;
+    const auto object_in = [](sdk::UObject* owner, std::wstring_view name) -> sdk::UObject* {
+        const auto data = owner != nullptr ? (sdk::UObject**)owner->get_property_data(name) : nullptr;
+        return data != nullptr ? *data : nullptr;
+    };
+    const auto animation = object_in(object_in(pawn, L"Mesh"), L"AnimScriptInstance");
+    if (animation == nullptr) { return false; }
+
+    static sdk::UClass* known_class{};
+    static int32_t state_offset{-1};
+    if (const auto its_class = animation->get_class(); its_class != known_class) {
+        known_class = its_class;
+        state_offset = -1;
+        const auto data = its_class != nullptr ? its_class->find_property(L"WeaponPushbackData") : nullptr;
+        const auto layout = data != nullptr ? (sdk::UStruct*)((sdk::FStructProperty*)data)->get_struct() : nullptr;
+        const auto state = layout != nullptr ? layout->find_property(L"State") : nullptr;
+        if (state != nullptr) { state_offset = data->get_offset() + state->get_offset(); }
+        SPDLOG_INFO("[Stalker2][SteadyCamera] Firing state of this character at {:#x}", state_offset);
+    }
+    return state_offset >= 0 && *((const uint8_t*)animation + state_offset) != 0;
 }
 
 bool read_payday3_control_rotation_property(sdk::APlayerController* controller, glm::vec3& out) {
@@ -4193,6 +4220,12 @@ void IXRTrackingSystemHook::update_view_rotation(sdk::UObject* reference_obj, Ro
         SPDLOG_WARN_ONCE("[IXRTrackingSystemHook] update_view_rotation skipped non-finite input rotation");
         return;
     }
+
+    const auto steady_now = std::chrono::duration<double>(now.time_since_epoch()).count();
+    if (has_double && vr->is_steady_camera_enabled()) {
+        rot_d->yaw = m_process_view_rotation_data.steady.without_recoil(
+            rot_d->yaw, stalker2_gun_is_firing(), std::fabs(vr->get_right_stick_axis().x) > 0.15f, steady_now);
+    }
     
     const auto view_mat_inverse =
     has_double ?
@@ -4332,6 +4365,7 @@ void IXRTrackingSystemHook::update_view_rotation(sdk::UObject* reference_obj, Ro
         rot_d->yaw = euler.y;
         rot_d->roll = euler.z;
         g_hook->m_last_view_rotation_double = *rot_d;
+        m_process_view_rotation_data.steady.came_out(rot_d->yaw, steady_now);
     } else {
         rot->pitch = euler.x;
         rot->yaw = euler.y;

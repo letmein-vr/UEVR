@@ -33267,6 +33267,23 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
             mods[i]->on_early_calculate_stereo_view_offset(stereo, view_index, view_rotation, world_to_meters, view_location, g_hook->m_has_double_precision);
         }
 
+        // Stalker 2: the character's head sways while sprinting, with each shot and with every breath, and the game's camera
+        // sits on it. Before the hands are placed by it, so that the gun and the view stay together.
+        if (g_hook->m_has_double_precision && g_hook->m_tracking_system_hook != nullptr) {
+            static uevr::steady_camera::Place place{};
+            if (vr->is_steady_camera_enabled()) {
+                const auto aim = g_hook->m_tracking_system_hook->get_process_view_rotation_data().steady.yaw(
+                    std::chrono::duration<double>(std::chrono::high_resolution_clock::now().time_since_epoch()).count());
+                auto* const turned = reinterpret_cast<Rotator<double>*>(view_rotation);
+                if (aim) { turned->yaw = uevr::steady_camera::without_sway(turned->yaw, *aim); }
+                auto* const at = reinterpret_cast<Vector3d*>(view_location);
+                const auto held = place.steady({at->x, at->y, at->z}, !vr->is_roomscale_enabled());
+                *at = {held[0], held[1], held[2]};
+            } else {
+                place.forget();
+            }
+        }
+
         for (size_t i = 0; i < mods.size(); ++i) {
             uevr::perf::FrameProfiler::Scope _perf{stereo_pre_perf_slots[i]};
             mods[i]->on_pre_calculate_stereo_view_offset(stereo, view_index, view_rotation, world_to_meters, view_location, g_hook->m_has_double_precision);

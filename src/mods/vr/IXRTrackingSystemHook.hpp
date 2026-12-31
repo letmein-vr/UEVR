@@ -10,6 +10,7 @@
 #include <sdk/FinchAim.hpp>
 #include <sdk/ObjectIdentity.hpp>
 #include "FinchMenuView.hpp"
+#include "SteadyCamera.hpp"
 #include <safetyhook.hpp>
 
 #include "Mod.hpp"
@@ -34,6 +35,7 @@ public:
         glm::quat last_aim_rot{glm::identity<glm::quat>()};
         bool was_called{false};
         bool auto_enabled_decoupled_pitch{false};
+        uevr::steady_camera::Aim steady{};
     };
 
 public:
