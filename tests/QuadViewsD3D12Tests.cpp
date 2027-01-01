@@ -1214,7 +1214,7 @@ int main(int argc, char** argv) {
     // "warp", "ours" (the warp of Alternate Frame Warping) or "composite" does only that part, so that they can run side by side. "ours 2": only its third scene.
     const auto scene = [&](int n) { return argc < 3 || std::atoi(argv[2]) == n; };
     const bool all = argc < 2, ours = all || std::strcmp(argv[1], "ours") == 0, warps = all || std::strcmp(argv[1], "warp") == 0, composites = all || std::strcmp(argv[1], "composite") == 0;
-    if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)))) { if (composites) { run(adapter.Get(), "software", false); } if (warps) { warp(adapter.Get(), "warp, software", false); } if (ours && scene(0)) { warp(adapter.Get(), "UEVR's warp, software", false, false, false, true); } }
+    if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)))) { if (composites) { run(adapter.Get(), "software", false); } if (warps) { warp(adapter.Get(), "warp, software", false); } if (argc > 2 && ours && scene(0)) { /* Takes many minutes: only when asked for. */ warp(adapter.Get(), "UEVR's warp, software", false, false, false, true); } }
     adapter.Reset();
     DXGI_ADAPTER_DESC1 desc{};
     if (SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))) &&
