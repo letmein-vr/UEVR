@@ -4939,7 +4939,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
                 auto fw_rt = g_framework->get_rendertarget_d3d12();
 
-                if (fw_rt && g_framework->is_drawing_anything()) {
+                if (fw_rt && g_framework->is_picture_needed_in_headset()) {
                     if (is_ue58_runtime_cached()) {
                         m_openxr.copy_framework_ui_ue58(
                             fw_rt.Get(),

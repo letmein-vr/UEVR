@@ -108,6 +108,8 @@ private:
     vr::VROverlayHandle_t m_overlay_handle{};
     vr::VROverlayHandle_t m_thumbnail_handle{};
     vr::VROverlayHandle_t m_slate_overlay_handle{};
+    vr::VROverlayHandle_t m_fps_overlay_handle{};
+    bool m_fps_overlay_shown{};
 
     bool m_closed_ui{false};
     bool m_just_closed_ui{false};
@@ -232,6 +234,7 @@ private:
         XrCompositionLayerCylinderKHR m_slate_layer_cylinder{};
         XrCompositionLayerCylinderKHR m_slate_layer_cylinder_right{};
         UILayerPoseBasis m_daysgone_ahud_pose_basis{};
+        std::optional<std::reference_wrapper<XrCompositionLayerQuad>> generate_fps_quad(); // FpsCounter.hpp
         XrCompositionLayerQuad m_framework_ui_layer{};
         XrCompositionLayerQuad m_bl4_reticle_layer{};
         std::array<XrCompositionLayerQuad, bl4_hud_panels::MAX_PANELS> m_bl4_hud_panel_layers{};
@@ -250,4 +253,5 @@ private:
     void update_overlay_openvr();
     bool update_wrist_overlay_openvr();
     void update_slate_openvr();
+    void update_fps_openvr();
 };}

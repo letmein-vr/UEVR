@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "FrameProfiler.hpp"
+#include "../FpsCounter.hpp"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -4372,6 +4373,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         }
     } else {
         this->ever_submitted = true;
+        uevr::FpsCounter::get().note_picture();
         if (submitted_real_projection) {
             this->everspace2_has_real_projection_submit.store(true, std::memory_order_release);
         }

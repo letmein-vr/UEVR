@@ -12,6 +12,7 @@
 
 #include "OverlayComponent.hpp"
 #include "DispatchMoviePolicy.hpp"
+#include "FpsCounter.hpp"
 
 namespace vrmod {
 void OverlayComponent::on_reset() {
@@ -72,6 +73,16 @@ std::optional<std::string> OverlayComponent::on_initialize_openvr() {
         if (overlay_error != vr::VROverlayError_None) {
             return "VROverlay failed to set overlay input method: " + std::string{vr::VROverlay()->GetOverlayErrorNameFromEnum(overlay_error)};
         }
+    }
+
+    // Nothing else depends on it, so VR goes on without it.
+    m_fps_overlay_shown = false;
+    if (const auto error = create_overlay("UEVR FPS", 0.3f, m_fps_overlay_handle)) {
+        spdlog::warn("[FpsCounter] {}", *error);
+        m_fps_overlay_handle = vr::k_ulOverlayHandleInvalid;
+    } else {
+        vr::VROverlay()->SetOverlayInputMethod(m_fps_overlay_handle, vr::VROverlayInputMethod_None);
+        vr::VROverlay()->HideOverlay(m_fps_overlay_handle);
     }
 
     return std::nullopt;
@@ -193,6 +204,7 @@ void OverlayComponent::update_input_mouse_emulation() {
 void OverlayComponent::on_post_compositor_submit() {
     this->update_overlay_openvr();
     this->update_slate_openvr();
+    this->update_fps_openvr();
 }
 
 
@@ -402,6 +414,54 @@ void OverlayComponent::update_slate_openvr() {
 
         vr::Texture_t ui_tex{(void*)&overlay_tex, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
         vr::VROverlay()->SetOverlayTexture(m_slate_overlay_handle, &ui_tex);   
+    }
+}
+
+// The FPS counter with the menu closed: its corner of UEVR's picture, fixed to the view. While the menu is open in front of the
+// player the counter is in that picture already.
+void OverlayComponent::update_fps_openvr() {
+    if (!VR::get()->get_runtime()->is_openvr() || m_fps_overlay_handle == vr::k_ulOverlayHandleInvalid) {
+        return;
+    }
+
+    const auto is_d3d11 = g_framework->get_renderer_type() == Framework::RendererType::D3D11;
+    const auto size = is_d3d11 ? g_framework->get_d3d11_rt_size() : g_framework->get_d3d12_rt_size();
+    const bool in_menu = g_framework->is_drawing_anything() && !m_framework_wrist_ui->value();
+    const auto area = in_menu ? std::nullopt : uevr::FpsCounter::get().area((int32_t)size.x, (int32_t)size.y);
+
+    if (!area) {
+        if (m_fps_overlay_shown) {
+            vr::VROverlay()->ClearOverlayTexture(m_fps_overlay_handle);
+            vr::VROverlay()->HideOverlay(m_fps_overlay_handle);
+            m_fps_overlay_shown = false;
+        }
+        return;
+    }
+
+    vr::VRTextureBounds_t bounds{};
+    bounds.uMin = area->x / size.x;
+    bounds.uMax = (area->x + area->width) / size.x;
+    bounds.vMin = area->y / size.y;
+    bounds.vMax = (area->y + area->height) / size.y;
+    vr::VROverlay()->SetOverlayTextureBounds(m_fps_overlay_handle, &bounds);
+
+    const auto place = uevr::FpsCounter::place(*area);
+    const vr::HmdMatrix34_t from_head{{{1.0f, 0.0f, 0.0f, place.right}, {0.0f, 1.0f, 0.0f, place.up}, {0.0f, 0.0f, 1.0f, -place.ahead}}};
+    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(m_fps_overlay_handle, vr::k_unTrackedDeviceIndex_Hmd, &from_head);
+    vr::VROverlay()->SetOverlayWidthInMeters(m_fps_overlay_handle, place.width);
+
+    if (is_d3d11) {
+        vr::Texture_t texture{(void*)g_framework->get_rendertarget_d3d11().Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto};
+        vr::VROverlay()->SetOverlayTexture(m_fps_overlay_handle, &texture);
+    } else {
+        vr::D3D12TextureData_t data{g_framework->get_rendertarget_d3d12().Get(), g_framework->get_d3d12_hook()->get_command_queue(), 0};
+        vr::Texture_t texture{(void*)&data, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
+        vr::VROverlay()->SetOverlayTexture(m_fps_overlay_handle, &texture);
+    }
+
+    if (!m_fps_overlay_shown) {
+        vr::VROverlay()->ShowOverlay(m_fps_overlay_handle);
+        m_fps_overlay_shown = true;
     }
 }
 
@@ -1169,10 +1229,38 @@ void OverlayComponent::OpenXR::reset_daysgone_ahud_pose() {
 }
 
 
+// The FPS counter with the menu closed: its corner of UEVR's picture, fixed to the view.
+std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::OpenXR::generate_fps_quad() {
+    auto& vr = VR::get();
+    const auto swapchain = vr->m_openxr->swapchains.find((uint32_t)runtimes::OpenXR::SwapchainIndex::FRAMEWORK_UI);
+
+    if (swapchain == vr->m_openxr->swapchains.end()) {
+        return std::nullopt;
+    }
+
+    const auto area = uevr::FpsCounter::get().area(swapchain->second.width, swapchain->second.height);
+
+    if (!area) {
+        return std::nullopt;
+    }
+
+    const auto place = uevr::FpsCounter::place(*area);
+    auto& layer = this->m_framework_ui_layer;
+    layer.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+    layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    layer.eyeVisibility = XrEyeVisibility::XR_EYE_VISIBILITY_BOTH;
+    layer.subImage.swapchain = swapchain->second.handle;
+    layer.subImage.imageRect = {{area->x, area->y}, {area->width, area->height}};
+    layer.space = vr->m_openxr->view_space;
+    layer.pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {place.right, place.up, -place.ahead}};
+    layer.size = {place.width, place.height};
+    return layer;
+}
+
 std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::OpenXR::generate_framework_ui_quad() {
     if (!g_framework->is_drawing_anything()) {
         m_parent->m_framework_intersect_state.intersecting = false;
-        return std::nullopt;
+        return generate_fps_quad();
     }
 
     auto& vr = VR::get();

@@ -2394,8 +2394,7 @@ private:
     GenericCameraPreset m_active_generic_camera_preset{};
     CameraCutState m_camera_cut_state{};
 
-    const ModToggle::Ptr m_show_fps{ ModToggle::create(generate_name("ShowFPSOverlay"), false) };
-    bool m_show_fps_state{ false };
+    const ModToggle::Ptr m_show_fps{ ModToggle::create(generate_name("ShowFPSOverlay"), false) }; // FpsCounter.hpp
 
     const ModToggle::Ptr m_show_statistics{ ModToggle::create(generate_name("ShowStatsOverlay"), false) };
     bool m_show_statistics_state{ false };
