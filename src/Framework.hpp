@@ -183,6 +183,8 @@ public:
     }
 
     bool is_drawing_anything() const;
+    bool is_picture_needed_in_headset() const; // The menu, the cursor or the FPS counter is in it.
+    ImFont* get_counter_font() const { return m_counter_font; }
 
     uint64_t get_d3d12_ui_generation() const {
         return m_d3d12_ui_generation.load(std::memory_order_acquire);
@@ -338,6 +340,7 @@ private:
 
     bool m_fonts_need_updating{true};
     int m_font_size{16};
+    ImFont* m_counter_font{}; // FpsCounter.hpp
     std::vector<AdditionalFont> m_additional_fonts{};
 
     std::recursive_mutex m_input_mutex{};

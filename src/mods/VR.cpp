@@ -1,6 +1,7 @@
 #define NOMINMAX
 
 #include "vr/NativeOpenXRArrayPolicy.hpp"
+#include "vr/FpsCounter.hpp"
 #include "vr/ControllerTouchBindings.hpp"
 #include "vr/StockFrameBindingMigration.hpp"
 #include "vr/DispatchMovie.hpp"
@@ -9005,7 +9006,10 @@ void VR::on_frame() {
     m_cvar_manager->on_frame();
     handle_keybinds();
 
-    if (!get_runtime()->ready()) {
+    const bool headset_ready = get_runtime()->ready();
+    uevr::FpsCounter::get().draw(headset_ready && m_show_fps->value(), g_framework->get_counter_font());
+
+    if (!headset_ready) {
         return;
     }
 
@@ -9426,6 +9430,7 @@ void VR::on_present() {
             }
 
             if (runtime->is_openvr()) {
+                uevr::FpsCounter::get().note_picture();
                 //vr::VRCompositor()->SetExplicitTimingMode(vr::VRCompositorTimingMode_Explicit_ApplicationPerformsPostPresentHandoff);
                 //vr::VRCompositor()->PostPresentHandoff();
             }
@@ -10715,6 +10720,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         m_controller_movement_is_activity->draw("Moving controllers count as used");
         ImGui::Checkbox("Controller test mode", &m_controller_test_mode);
         m_show_fps->draw("Show FPS");
+        ImGui::TextWrapped("Pictures a second that reach the headset, the ones made by frame warping included.");
         m_show_statistics->draw("Show Engine Statistics");
         m_enable_hitch_diagnostics->draw("Enable Hitch Diagnostics");
         m_ktjl_openxr_factory_repair->draw("KTJL OpenXR DXGI repair (next launch)");
@@ -11534,12 +11540,8 @@ void VR::update_statistics_overlay(sdk::UGameEngine* engine) {
         return;
     }
 
-    if (m_show_fps_state != m_show_fps->value()) {
-        engine->exec(L"stat fps");
-        m_show_fps_state = m_show_fps->value();
-    }
-
-    if (m_show_statistics_state != m_show_statistics->value()) {
+    // A switch nobody can read back: sent before the game can take it, it would be lost and the checkbox the wrong way round.
+    if (m_show_statistics_state != m_show_statistics->value() && engine->get_world() != nullptr) {
         engine->exec(L"stat unit");
         m_show_statistics_state = m_show_statistics->value();
     }
