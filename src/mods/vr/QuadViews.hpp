@@ -47,6 +47,13 @@ constexpr uint32_t scaled_size(uint32_t axis, uint32_t percent) {
     const uint32_t size = uint32_t(uint64_t(axis) * std::clamp(percent, 25u, 70u) / 100) / GRID * GRID;
     return (std::min)((std::max)(size, GRID * 2), axis);
 }
+// The sharp area's size as it can be drawn. An outer and an inner view lie one above the other in a picture as high as one eye, so
+// their two percentages may be 100 together: 65 beside 35, and 50 beside 50. More would switch the quad views off.
+inline constexpr uint32_t SHARP_LEAST = 35, SHARP_MOST = 65;
+constexpr uint32_t sharp_percent(long wanted, uint32_t outer_percent) {
+    const long room = 100 - long((std::min)(outer_percent, 65u));
+    return uint32_t(std::clamp(wanted, long(SHARP_LEAST), (std::min)(long(SHARP_MOST), room)));
+}
 constexpr Layout make_layout(uint32_t eye_w, uint32_t eye_h, uint32_t inner_percent, uint32_t outer_percent) {
     return {eye_w, eye_h, scaled_size(eye_w, inner_percent), scaled_size(eye_h, inner_percent), scaled_size(eye_w, outer_percent), scaled_size(eye_h, outer_percent)};
 }

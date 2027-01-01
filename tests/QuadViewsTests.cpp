@@ -396,8 +396,11 @@ int main(int argc, char** argv) {
         EXPECT(layout.pixel_share() <= 0.5f && layout.pixel_share() > 0.46f);
     }
     EXPECT(!make_layout(3200, 3200, 60).fits_stereo_target());
+    EXPECT(sharp_percent(65, 35) == 65 && sharp_percent(65, 50) == 50 && sharp_percent(90, 25) == 65 && sharp_percent(-5, 35) == 35 && sharp_percent(42, 35) == 42);
     // Different sizes for the sharp area and the surroundings, either one the larger: no two views overlap, all fit.
-    for (uint32_t w = 1000; w < 4200; w += 371) for (uint32_t h = 1000; h < 4200; h += 533) for (uint32_t in = 35; in <= 50; ++in) for (uint32_t out = 25; out <= 50; ++out) {
+    for (uint32_t w = 1000; w < 4200; w += 371) for (uint32_t h = 1000; h < 4200; h += 533) for (uint32_t wanted = SHARP_LEAST; wanted <= SHARP_MOST; ++wanted) for (uint32_t out = 25; out <= 50; ++out) {
+        const auto in = sharp_percent(long(wanted), out);
+        EXPECT(in == (std::min)(wanted, 100 - out));
         const auto l = make_layout(w, h, in, out);
         EXPECT(l.fits_stereo_target());
         for (uint32_t a = 0; a < VIEW_COUNT; ++a) {

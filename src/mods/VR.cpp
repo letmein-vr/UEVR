@@ -10127,6 +10127,9 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 }
                 m_quad_view_size->draw("Quad Views: Sharp Area Size (%)");
                 m_quad_wide_size->draw("Quad Views: Surroundings Resolution (%)");
+                if (const auto used = get_quad_view_size(); std::lround(m_quad_view_size->value()) > long(used)) {
+                    ImGui::TextWrapped("The sharp area is drawn at %u%%: together with the surroundings it can be 100%% at most. Lower the surroundings for a larger one.", used);
+                }
                 ImGui::TextWrapped("Lower is faster. The first sets how large the sharp area around your gaze is, the second how fine the picture outside it is. While quad views are on, Single-Pass Stereo is not used: they have their own.");
                 ImGui::TextWrapped("%s", m_fake_stereo_hook != nullptr ? m_fake_stereo_hook->get_quad_views_status() : "Default off.");
                 m_quad_outer_level->draw("Quad Views: DLSS / FSR Outside the Sharp Area");

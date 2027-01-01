@@ -891,8 +891,8 @@ public:
     }
 
     uint32_t get_quad_view_size() const {
-        if (const auto test = uevr::quad_views::SpeedTest::get().now().size; test > 0) { return (std::min)((uint32_t)test, (uint32_t)std::clamp(std::lround(m_quad_view_size->value()), 35l, 50l)); }
-        return (uint32_t)std::clamp(std::lround(m_quad_view_size->value()), 35l, 50l);
+        if (const auto test = uevr::quad_views::SpeedTest::get().now().size; test > 0) { return (std::min)((uint32_t)test, uevr::quad_views::sharp_percent(std::lround(m_quad_view_size->value()), get_quad_wide_size())); }
+        return uevr::quad_views::sharp_percent(std::lround(m_quad_view_size->value()), get_quad_wide_size());
     }
     bool is_counting_view_draws() const {
         return m_count_view_draws->value();
@@ -1906,7 +1906,7 @@ private:
     const ModToggle::Ptr m_steady_camera{ ModToggle::create(generate_name("SteadyCamera"), true) }; // SteadyCamera.hpp
     const ModToggle::Ptr m_shared_eyes{ ModToggle::create(generate_name("SharedEyes"), false) };
     const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("QuadViews"), true) };
-    const ModSlider::Ptr m_quad_view_size{ ModSlider::create(generate_name("QuadViewSize"), 35.0f, 50.0f, 42.0f) };
+    const ModSlider::Ptr m_quad_view_size{ ModSlider::create(generate_name("QuadViewSize"), float(uevr::quad_views::SHARP_LEAST), float(uevr::quad_views::SHARP_MOST), 42.0f) };
     const ModToggle::Ptr m_quad_frame_warp{ ModToggle::create(generate_name("QuadFrameWarp"), false) };
     const ModToggle::Ptr m_quad_warp_automatic{ ModToggle::create(generate_name("QuadWarpAutomatic"), true) }; // WarpChoice.hpp
     const ModToggle::Ptr m_quad_both_centres{ ModToggle::create(generate_name("QuadDrawBothSharp"), false) };
