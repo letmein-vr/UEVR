@@ -53,6 +53,8 @@ call :CompileShader quad_views_warp ps WarpToldPixelShader
 call :CompileShader quad_views_warp cs GuideComputeShader
 call :CompileShader quad_views_warp cs DepthComputeShader
 call :CompileShader quad_views_warp cs MoveComputeShader
+call :CompileShader quad_views_afw cs Take
+call :CompileShader quad_views_afw cs Give
 call :CompileShader afw_edge_depth cs EdgeDepth
 call :CompileShader afw_fill_gaps cs FillGaps
 call :CompileShader afw_fill_gaps cs FindArrivals

@@ -10109,6 +10109,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_quad_views->draw("Eye-Tracked Quad Views");
                 m_quad_frame_warp->draw("Quad Views: Frame Warp");
                 ImGui::TextWrapped("Much faster. One eye is drawn a frame, the other is made from it and from its own last picture. Needs DLSS or FSR.");
+                m_quad_afw_engine->draw("Quad Views: Frame Warp by UEVR");
+                ImGui::TextWrapped("The warp of Alternate Frame Warping, for quad views. Off: the one made for quad views. Frame generation with OFXR-Bridge always uses that one.");
                 m_quad_warp_automatic->draw("Quad Views: Frame Warp, Switch by Itself");
                 ImGui::TextWrapped("Draws both sharp areas while your headset's rate holds, and only one eye a frame when it would not. Now: %s.",
                     !uevr::quad_views::g_warp_automatic.load() ? "not in use" : uevr::quad_views::WarpChoice::get().sharp() ? "both sharp areas drawn" : "one eye a frame");

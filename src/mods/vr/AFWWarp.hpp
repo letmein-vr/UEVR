@@ -33,6 +33,7 @@ public:
         const AFWObjectMotion::HistoryMotion* history_motion{};
         glm::mat4 space_to_made{};        // space of history_motion -> clip space of the made eye
         bool debug{};                     // tint the picture by where each pixel comes from
+        bool part_of_more{};              // a wider view lies behind this one: alpha 0 where only that one can know
     };
 
     // eye = the drawn one. False = nothing recorded.
@@ -99,6 +100,7 @@ public:
             uint32_t has_motion;
             uint32_t has_depth;
             uint32_t debug;
+            uint32_t part;
         } constants{};
         static_assert(sizeof(Constants) <= CONSTANTS_SIZE);
 
@@ -120,6 +122,7 @@ public:
         constants.still = in.ignore_motion_threshold / 2160.0f * (float)height;
         constants.has_depth = has_depth ? 1 : 0;
         constants.debug = in.debug ? 1 : 0;
+        constants.part = in.part_of_more ? 1 : 0;
 
         const auto* motion = has_last && in.history_motion != nullptr && in.history_motion->moved != nullptr ? in.history_motion : nullptr;
         if (motion != nullptr) {

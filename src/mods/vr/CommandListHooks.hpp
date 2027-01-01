@@ -14,6 +14,7 @@
 #include "GpuProfiler.hpp"
 #include "InnerSkip.hpp"
 #include "PairedDraws.hpp"
+#include "QuadAfwWarp.hpp"
 #include "ViewDrawCounters.hpp"
 
 namespace uevr::quad_views {
@@ -107,14 +108,14 @@ private:
         return *instance;
     }
     static inline std::atomic<CommandListHooks*> s_made{};
-    enum Call : size_t { RESET, DRAW, DRAW_INDEXED, VIEWPORTS, SCISSORS, ROOT, CONSTANTS, TARGETS, PIPELINE, CLOSE, DISPATCH, INDIRECT, JOB_ROOT, JOB_CONSTANTS, MESH, COUNT };
-    static constexpr std::array<size_t, COUNT> SLOTS{10, 12, 13, 21, 22, 30, 38, 46, 25, 9, 14, 59, 29, 37, 79};
+    enum Call : size_t { RESET, DRAW, DRAW_INDEXED, VIEWPORTS, SCISSORS, ROOT, CONSTANTS, TARGETS, PIPELINE, CLOSE, DISPATCH, INDIRECT, JOB_ROOT, JOB_CONSTANTS, BARRIER, MESH, COUNT };
+    static constexpr std::array<size_t, COUNT> SLOTS{10, 12, 13, 21, 22, 30, 38, 46, 25, 9, 14, 59, 29, 37, 26, 79};
     struct Hook { void** table{}; std::array<void*, COUNT> original{}; };
     using List = ID3D12GraphicsCommandList;
 
     static void* detour(size_t i) {
         void* const all[COUNT]{(void*)&reset, (void*)&draw, (void*)&draw_indexed, (void*)&viewports, (void*)&scissors, (void*)&root,
-            (void*)&constants, (void*)&targets, (void*)&pipeline, (void*)&close, (void*)&dispatch, (void*)&execute_indirect, (void*)&job_root, (void*)&job_constants, (void*)&dispatch_mesh};
+            (void*)&constants, (void*)&targets, (void*)&pipeline, (void*)&close, (void*)&dispatch, (void*)&execute_indirect, (void*)&job_root, (void*)&job_constants, (void*)&barrier, (void*)&dispatch_mesh};
         return all[i];
     }
     static bool write(void** slot, void* value) {
@@ -135,6 +136,12 @@ private:
         for (size_t i = 0; i < count; ++i) { hook.original[i] = table[SLOTS[i]]; }
         m_tables.store(n + 1, std::memory_order_release); // The originals must be there before the first call arrives.
         for (size_t i = 0; i < count; ++i) { if (!write(&table[SLOTS[i]], detour(i))) { m_failed = true; } }
+    }
+    // The game's velocity for UEVR's own frame warp, as soon as it is drawn.
+    static void STDMETHODCALLTYPE barrier(List* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
+        const auto original = (VelocityTap::Barrier)hook_of(list).original[BARRIER];
+        original(list, count, barriers);
+        if (auto& tap = VelocityTap::get(); tap.wanted() && barriers != nullptr) { tap.on_barrier(list, count, barriers, original); }
     }
     static const Hook& hook_of(void* list) {
         auto& self = get();

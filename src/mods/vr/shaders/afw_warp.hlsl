@@ -29,6 +29,7 @@ cbuffer Params : register(b0)
     uint   g_has_motion;
     uint   g_has_depth;                    // g_out_depth is there
     uint   g_debug;                        // tint by where a pixel comes from
+    uint   g_part;                         // a wider view lies behind this one, see nothing_here
 };
 
 Texture2D<float4> g_color      : register(t0); // the drawn eye
@@ -675,6 +676,24 @@ float3 own_shine(float2 drawn_at, float drawn_depth, float2 last_at, float last_
     return sum / max(count, 1.0);
 }
 
+// The sharp area of quad views is only a part: where its pictures end, the wide view behind it knows more. Alpha 0 shows that one.
+void nothing_here(uint2 pixel) { write(pixel, 0.0, 0.0); }
+
+// Past the border of the own last picture, where a hand or weapon reached that border: it goes on there, and the drawn eye,
+// which has it elsewhere, shows what is behind it.
+bool goes_on_outside(float2 p, float depth)
+{
+    float3 at;
+    return g_has_last != 0 && depth <= g_near && project(g_to_last, p, depth, at) && !inside(at.xy) && g_last_depth.Load(int3(texel(at.xy), 0)) > g_near;
+}
+
+// Both pictures reach there and do not show it: then the wide ones do not either. With one picture only, the wide view has its own last one still.
+bool hidden_from_both(float2 p, float depth)
+{
+    float3 at;
+    return g_has_last != 0 && project(g_to_drawn, p, depth, at) && inside(at.xy) && project(g_to_last, p, depth, at) && inside(at.xy);
+}
+
 [numthreads(GROUP, GROUP, 1)]
 void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_group : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
@@ -888,6 +907,11 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
     }
     if (has_now)
     {
+        if (g_part != 0 && goes_on_outside(p, now.depth))
+        {
+            nothing_here(id.xy);
+            return;
+        }
         write(id.xy, show(sharp(g_color, now.at), float3(1.0, 0.5, 0.0)), now.depth);
         return;
     }
@@ -930,6 +954,11 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
 
     if (closest < 0) // nothing around either
     {
+        if (g_part != 0)
+        {
+            nothing_here(id.xy);
+            return;
+        }
         write(id.xy, show(g_color.SampleLevel(g_linear, p / g_size, 0).rgb, float3(1.0, 0.0, 1.0)), 0.0);
         return;
     }
@@ -943,6 +972,12 @@ void Warp(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 in_gro
             if (side_steps[b] != 0 && side_length(b, side_steps[b]) <= reach && side_depth[b] * GONE < side_depth[closest])
                 closest = b;
         }
+    }
+
+    if (g_part != 0 && !hidden_from_both(p, side_depth[closest]))
+    {
+        nothing_here(id.xy);
+        return;
     }
 
     float3 color = 0.0;

@@ -20,6 +20,7 @@
 
 #include "DlssPreset.hpp"
 #include "FsrInput.hpp"
+#include "QuadAfwWarp.hpp"
 #include "QuadViews.hpp"
 #include "WarpRecorder.hpp"
 
@@ -163,7 +164,26 @@ public:
             for (auto& s : move.scale) { s *= float(sign.load()); }
         }();
         const bool right = copy(list, in.depth, in.x, in.y, in.size, in.inner ? inner_y : 0, in.inner, shake, move);
+        if (known) { take_for_afw(list, in, *frame, shake, move, right); }
         return right && correct.load() ? m_right_move[in.inner].Get() : nullptr;
+    }
+    // The same view for UEVR's own warp, see QuadAfwWarp.hpp. right: `copy` has put the movement right.
+    void take_for_afw(ID3D12GraphicsCommandList* list, const UpscalerInput& in, const DrawnFrame& frame, const std::array<float, 2>& shake, const Movement& move, bool right) {
+        const auto format = view_format(in.depth->GetDesc().Format);
+        if (format == DXGI_FORMAT_UNKNOWN || in.depth->GetDesc().SampleDesc.Count != 1) { return; }
+        const auto view = view_of(*frame.eye, in.inner);
+        AfwPasses::Given given{in.depth, format, in.x, in.y, in.size, shake};
+        given.now = frame.views[view]; given.then = frame.before[view];
+        if (m_was_moving) { given.game_move = move.texture; given.right_move = right ? m_right_move[in.inner].Get() : nullptr; given.move_x = move.x; given.move_y = move.y; given.move_size = move.size; given.move_scale = move.scale; given.frames = move.frames; }
+        AfwPasses::get().take(list, given, frame, in.inner);
+    }
+    static DXGI_FORMAT view_format(DXGI_FORMAT format) {
+        switch (format) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+        default: return DXGI_FORMAT_UNKNOWN;
+        }
     }
     std::atomic<bool> correct{true}; // Give DLSS the corrected movement.
     std::atomic<int> sign{1}, shake_sign{1}; // To find out how the game counts.
@@ -171,20 +191,17 @@ public:
     // True: the corrected movement is ready in `m_right_move`.
     bool copy(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t x, uint32_t y, ViewSize size, uint32_t to_y, bool inner, std::array<float, 2> shake = {}, const Movement& move = {}) {
         const auto desc = depth->GetDesc();
-        DXGI_FORMAT format{};
-        switch (desc.Format) {
-        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
-        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
-        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_FLOAT: format = DXGI_FORMAT_R32_FLOAT; break;
-        default: return false;
-        }
+        const auto format = view_format(desc.Format);
+        if (format == DXGI_FORMAT_UNKNOWN) { return false; }
         std::scoped_lock lock{m_mutex};
+        m_was_moving = false;
         if (m_fresh == nullptr || desc.SampleDesc.Count != 1 || size.w < 16 || size.h < 16 || size.w > m_width || to_y + size.h > m_height ||
             x + size.w > desc.Width || y + size.h > desc.Height) { return false; }
         // Only as the game has it: a texel for every texel of the depth.
         const auto moved = move.texture != nullptr ? move.texture->GetDesc() : D3D12_RESOURCE_DESC{};
         const bool moving = moved.Format == DXGI_FORMAT_R16G16_FLOAT && moved.SampleDesc.Count == 1 && move.x + move.size.w <= moved.Width && move.y + move.size.h <= moved.Height &&
             move.scale[0] != 0 && move.scale[1] != 0 && right_move(inner, moved);
+        m_was_moving = moving;
         const auto step = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const auto slot = m_slot++ % SLOTS * 5 * step;
         auto cpu = m_heap->GetCPUDescriptorHandleForHeapStart();
@@ -265,6 +282,7 @@ private:
     std::array<ComPtr<ID3D12Resource>, 2> m_right_move{};
     std::vector<std::array<ComPtr<ID3D12DeviceChild>, 7>> m_old{};
     uint32_t m_width{}, m_height{}, m_slot{};
+    bool m_was_moving{}; // The view taken last had a movement to go by. Only the thread that runs the upscaler asks.
     std::atomic<uint32_t> m_inner_y{};
     std::atomic<bool> m_inner{true}; // Are the inner views' depths needed too?
     std::array<std::atomic<ViewSize>, 2> m_size{};
@@ -453,6 +471,7 @@ public:
         }
         device->CreateDepthStencilView(m_nearest.Get(), nullptr, m_dsv->GetCPUDescriptorHandleForHeapStart());
         m_grid = grid;
+        m_format = format;
         // Without it there is a warp, but no frame generation with it.
         if (m_warp_told != nullptr && !m_guides.setup(device, m_depths.Get(), m_moves.Get(), m_told.Get())) { m_warp_told.Reset(); }
         m_ready = true;
@@ -487,6 +506,12 @@ public:
         change_state(list, all, D3D12_RESOURCE_STATE_COPY_DEST, READ);
         }
         m_eyes[fresh] = now;
+
+        // Frame generation is told of each pixel's movement, which only the warp below does.
+        if (!guides && AfwPasses::get().record(list, m_grid.Get(), READ, m_format, frame, m_made.Get(), READ, tint == 1)) {
+            WarpRecorder::get().frame(list, m_grid.Get(), m_depths.Get(), m_moves.Get(), m_made.Get(), frame, now.depth);
+            return true;
+        }
 
         const auto& old = m_eyes[held];
         ID3D12DescriptorHeap* const heaps[]{m_srv.Get()};
@@ -569,6 +594,7 @@ private:
     std::array<ComPtr<ID3D12Resource>, 2> m_seeds{};
     std::array<Eye, 2> m_eyes{};
     uint32_t m_step{}, m_rtv_step{};
+    DXGI_FORMAT m_format{};
     bool m_ready{};
 };
 } // namespace uevr::quad_views

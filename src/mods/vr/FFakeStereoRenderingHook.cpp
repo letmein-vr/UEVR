@@ -6511,7 +6511,7 @@ void hook_dlss(const char* why) {
 bool frame_warp_ready(bool wanted, bool centre) {
     static uint32_t last{}, last_frame{}, steady{};
     auto& tap = uevr::quad_views::DepthTap::get();
-    if (!wanted) { tap.want(0); steady = 0; return false; }
+    if (!wanted) { tap.want(0); uevr::quad_views::VelocityTap::get().want(nullptr, 0, 0); steady = 0; return false; }
     hook_dlss("Frame warp");
     tap.want(g_frame.layout().outer_h, centre);
     const auto taken = tap.taken();

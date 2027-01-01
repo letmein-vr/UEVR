@@ -17,6 +17,7 @@
 #include <wrl/client.h>
 
 #include "mods/vr/QuadViewCompositor.hpp"
+#include "mods/vr/AFWPassesSetup.inl"
 #include "mods/vr/CommandListHooks.hpp"
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_D3D12
@@ -76,7 +77,10 @@ struct Room {
     }
 };
 // both: the frame warp's other kind, with both eyes' sharp areas drawn: there nothing may come from the warp.
-static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both = false, bool flips = false) {
+// ours: by UEVR's own warp, see QuadAfwWarp.hpp.
+static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both = false, bool flips = false, bool ours = false) {
+    g_afw_engine.store(ours);
+    const auto made_by_ours = AfwPasses::get().times();
     ComPtr<ID3D12Device> device;
     HR(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)));
     ComPtr<ID3D12InfoQueue> messages; device.As(&messages);
@@ -86,7 +90,7 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
     HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
     HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
     HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
-    const D3D12_QUERY_HEAP_DESC query_desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2};
+    const D3D12_QUERY_HEAP_DESC query_desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4};
     HR(device->CreateQueryHeap(&query_desc, IID_PPV_ARGS(&queries)));
     const uint32_t eye = timing ? 2688 : 800, target_w = eye * 2;
     Frame frame;
@@ -108,6 +112,13 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
     ComPtr<ID3D12Resource> guide_back;
     HR(device->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&guide_back)));
     std::optional<DrawnFrame> past{};
+    // Unreal's velocity: where a thing that moves was one frame ago, as the engine encodes it.
+    ComPtr<ID3D12Resource> velocity, velocity_upload;
+    HR(texture(VelocityTap::FORMAT, target_w, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, velocity));
+    const UINT velocity_pitch = (target_w * 8 + 255) & ~255u;
+    auto velocity_buffer = buffer; velocity_buffer.Width = UINT64(velocity_pitch) * eye;
+    HR(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &velocity_buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&velocity_upload)));
+    if (ours) { VelocityTap::get().want(device.Get(), target_w, eye); }
     HR(device->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
     HR(device->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&times)));
     Compositor compositor;
@@ -152,6 +163,9 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
         const auto& layout = drawn.layout;
         uint8_t *colours{}, *depths{}, *moves{};
         std::array<std::vector<std::array<float, 4>>, 2> wanted{}; for (auto& w : wanted) { w.resize(size_t(eye) * eye); } // What DLSS should be told, where it was told something else, and whether.
+        uint8_t* velocities{};
+        if (FAILED(velocity_upload->Map(0, nullptr, (void**)&velocities))) { ++failures; return drawn; }
+        std::memset(velocities, 0, size_t(velocity_pitch) * eye);
         if (FAILED(upload->Map(0, nullptr, (void**)&colours)) || FAILED(depth_upload->Map(0, nullptr, (void**)&depths)) || FAILED(motion_upload->Map(0, nullptr, (void**)&moves))) { ++failures; return drawn; }
         const ViewSize outer{layout.outer_w * 2 / 3, layout.outer_h * 2 / 3}, inner_size{layout.view_w * 2 / 3, layout.view_h * 2 / 3};
         for (uint32_t index = 0; index < frame.view_count(); ++index) {
@@ -173,6 +187,17 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
                 const float d = float(NEAR_PLANE / far_off);
                 const auto at = size_t(y + (inner ? outer.h : 0));
                 std::memcpy(depths + at * pitch + size_t(x) * 4, &d, 4);
+                if (thing != Room::STILL && drawn.drawn_before[frame.view(index)]) {
+                    const auto& then = drawn.before[frame.view(index)];
+                    const auto axes = axes_of(then.pose.rotation); const auto step = room.step(thing);
+                    std::array<double, 3> q{};
+                    for (int a = 0; a < 3; ++a) { for (int i = 0; i < 3; ++i) { q[a] += (view.pose.location[i] + ray[i] * far_off - step[i] - then.pose.location[i]) * axes[a][i]; } }
+                    const double off[2]{((q[1] / q[0] * then.lens[0][0] + then.lens[2][0]) * 0.5 + 0.5 - u) * -4, (0.5 - (q[2] / q[0] * then.lens[1][1] + then.lens[2][1]) * 0.5 - v) * 4};
+                    const float nearer = float(double(d) - NEAR_PLANE / q[0]); uint32_t bits; std::memcpy(&bits, &nearer, 4);
+                    const auto encoded = [](double o) { return uint16_t(std::clamp(std::copysign(std::sqrt(std::fabs(o)), o) * 0.499 * 0.5 * 65535 + 32767 + 0.5, 1.0, 65535.0)); };
+                    const uint16_t texel[4]{encoded(off[0]), encoded(off[1]), uint16_t(bits >> 16), uint16_t(bits & 0xFFFE)};
+                    std::memcpy(velocities + at * velocity_pitch + size_t(x) * 8, texel, 8);
+                }
             }
             // The engine's movement: the camera since this eye was last drawn, two frames ago, the things' own of one frame.
             // As fine as the depth, or (as in the game) as the finished picture, each then the nearest thing's around.
@@ -204,7 +229,7 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
                 wanted[inner][size_t(y + begins) * eye + x] = {right[0], right[1], thing == Room::STILL ? 0.0f : 1.0f, edge || *since + 1 == number ? 0.0f : 1.0f};
             }
         }
-        upload->Unmap(0, nullptr); depth_upload->Unmap(0, nullptr); motion_upload->Unmap(0, nullptr);
+        upload->Unmap(0, nullptr); depth_upload->Unmap(0, nullptr); motion_upload->Unmap(0, nullptr); velocity_upload->Unmap(0, nullptr);
         const auto put = [&](ID3D12Resource* to, ID3D12Resource* from, DXGI_FORMAT format) {
             D3D12_TEXTURE_COPY_LOCATION a{to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b{from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
             b.PlacedFootprint = {0, {format, target_w, eye, 1, pitch}};
@@ -215,14 +240,36 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
         change_state(list.Get(), scene.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
         change_state(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         auto& tap = DepthTap::get();
+        if (ours) {
+            D3D12_TEXTURE_COPY_LOCATION a{velocity.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b{velocity_upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            b.PlacedFootprint = {0, {VelocityTap::FORMAT, target_w, eye, 1, velocity_pitch}};
+            list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+            change_state(list.Get(), velocity.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            D3D12_RESOURCE_BARRIER finished{};
+            finished.Transition = {velocity.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
+            list->ResourceBarrier(1, &finished);
+            VelocityTap::get().on_barrier(list.Get(), 1, &finished, [](ID3D12GraphicsCommandList* l, UINT n, const D3D12_RESOURCE_BARRIER* all) { l->ResourceBarrier(n, all); });
+            change_state(list.Get(), velocity.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         const auto known = [&](bool inner) {
             const auto view = view_of(*drawn.eye, inner);
             return drawn.drawn_before[view] ? Movement{motion.Get(), 0, timing ? (inner ? layout.outer_h : 0) : inner ? outer.h : 0, timing ? (inner ? ViewSize{layout.view_w, layout.view_h} : ViewSize{layout.outer_w, layout.outer_h}) : inner ? inner_size : outer, {1, 1}, drawn.views[view], drawn.before[view], drawn.frame - *drawn.drawn_before[view], drawn.last_body} : Movement{};
         };
         const bool has_past = drawn.drawn_before[view_of(*drawn.eye, false)].has_value();
-        EXPECT(tap.copy(list.Get(), depth.Get(), 0, 0, outer, 0, false, shake, known(false)) == has_past);
+        const auto for_ours = [&](bool inner, bool right) { if (!ours) { return; }
+            UpscalerInput in{depth.Get(), 0, inner ? outer.h : 0, inner ? inner_size : outer};
+            in.inner = inner;
+            tap.take_for_afw(list.Get(), in, drawn, shake, known(inner), right);
+        };
+        list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
+        const bool right_outer = tap.copy(list.Get(), depth.Get(), 0, 0, outer, 0, false, shake, known(false));
+        EXPECT(right_outer == has_past);
+        for_ours(false, right_outer);
         const auto& centre_before = drawn.drawn_before[view_of(*drawn.eye, true)];
-        EXPECT(tap.copy(list.Get(), depth.Get(), 0, outer.h, inner_size, layout.outer_h, true, shake, known(true)) == (centre_before && drawn.frame - *centre_before > 1));
+        const bool right_inner = tap.copy(list.Get(), depth.Get(), 0, outer.h, inner_size, layout.outer_h, true, shake, known(true));
+        EXPECT(right_inner == (centre_before && drawn.frame - *centre_before > 1));
+        for_ours(true, right_inner);
+        list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
         for (const bool inner : {false, true}) {
             if (!has_past || flips || (inner && both)) { continue; }
             change_state(list.Get(), tap.for_dlss(inner), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -234,10 +281,10 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
             change_state(list.Get(), tap.for_dlss(inner), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-        EXPECT(compositor.record(list.Get(), drawn, D3D12_RESOURCE_STATE_RENDER_TARGET, false, false, true));
+        EXPECT(compositor.record(list.Get(), drawn, D3D12_RESOURCE_STATE_RENDER_TARGET, false, false, !ours));
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         const auto& guides = compositor.guides();
-        EXPECT(guides.done() == !both);
+        EXPECT(guides.done() == (!both && !ours));
         for (const bool inner : {false, true}) {
             if (!guides.done()) { continue; }
             const auto resource = guides.motion(inner);
@@ -247,7 +294,7 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
             list->CopyTextureRegion(&a, 0, inner ? guides.size(false).h : 0, 0, &b, nullptr);
             change_state(list.Get(), resource, D3D12_RESOURCE_STATE_COPY_SOURCE, WarpGuides::REST);
         }
-        list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, times.Get(), 0);
+        list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, times.Get(), 0);
         change_state(list.Get(), scene.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION a{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, b{scene.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         a.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, target_w, eye, 1, pitch}};
@@ -302,7 +349,8 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
             }
             right_motion->Unmap(0, nullptr);
             if (number == 3) { std::printf("  %s, movement for DLSS: off by %.4f texels on average for still things, %.3f for moving ones; by more than half a texel: %.4f%% and %.2f%%\n", name, sum[0] / count[0], sum[1] / count[1], 100 * bad[0] / count[0], 100 * bad[1] / count[1]); }
-            const bool told_right = sum[0] / count[0] < 0.02 && bad[0] < count[0] * 0.0005 && sum[1] / count[1] < (jumped == 0 ? 0.1 : 0.2); // Replayed frames come closer to the post than the others.
+            // UEVR's pass takes what stands still right before a moving thing for a part of it, as it has to for the lens of a scope.
+            const bool told_right = ours ? sum[0] / count[0] < 0.17 && bad[0] < count[0] * 0.03 && sum[1] / count[1] < 0.2 : sum[0] / count[0] < 0.02 && bad[0] < count[0] * 0.0005 && sum[1] / count[1] < (jumped == 0 ? 0.1 : 0.2); // Replayed frames come closer to the post than the others.
             if (!told_right) { std::printf("  frame %u: %.4f, %.4f%%, %.3f\n", number, sum[0] / count[0], 100 * bad[0] / count[0], sum[1] / count[1]); }
             EXPECT(told_right);
         }
@@ -348,6 +396,21 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
         if (const char* file = std::getenv("QUAD_WARP_PICTURE"); file != nullptr && !timing && !both && std::strcmp(what, "made eye") == 0) { if (auto* out = std::fopen((std::string(file) + ".marked").c_str(), "wb")) { std::fwrite(marked.data(), 1, marked.size(), out); std::fwrite(picture.data(), 1, picture.size(), out); std::fclose(out); } }
         return std::pair{sum / count, double(bad) / count};
     };
+    // The wide view around the sharp area. It is coarser than the truth on either eye, so the made one is held against the drawn one.
+    const auto around = [&](const DrawnFrame& drawn, uint32_t e) {
+        const auto& view = drawn.views[view_of(e, false)];
+        const auto& window = drawn.windows[e];
+        double sum{}; size_t bad{}, count{};
+        for (uint32_t y = eye / 16; y < eye * 15 / 16; y += 2) for (uint32_t x = eye / 16; x < eye * 15 / 16; x += 2) {
+            if (x + 2 >= uint32_t(window.x) && x < window.x + window.w + 2 && y + 2 >= uint32_t(window.y) && y < window.y + window.h + 2) { continue; }
+            const auto truth = smooth(view, x, y, eye, eye);
+            const auto* const got = &shown[(size_t(y) * target_w + e * eye + x) * 4];
+            double off{}; for (int i = 0; i < 3; ++i) { off = std::max(off, std::fabs(truth[i] * 255 - got[i])); }
+            sum += off; bad += off > 25; ++count;
+        }
+        std::printf("  %s, around the sharp area, %s eye: mean %.2f of 255, %.3f%% clearly wrong\n", name, e == *drawn.eye ? "drawn" : "made", sum / count, 100.0 * bad / count);
+        return std::pair{sum / count, double(bad) / count};
+    };
     DrawnFrame drawn{};
     if (flips) { // The kind changes on the way: four frames with both sharp areas, four with one eye, two with both again.
         for (uint32_t n = 0; n < 10; ++n) {
@@ -357,20 +420,22 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
             if (n < 3) { continue; }
             char what[64]; std::snprintf(what, sizeof(what), "frame %u, %s", n, both ? "drawn" : n == 4 ? "made, the first" : "made");
             const auto made = judge(drawn, *drawn.eye ^ 1, shown, what);
-            EXPECT(both ? made.second == 0 : made.first < 2.6 && made.second < 0.015);
+            // UEVR's has no picture of this eye to go by at first: then the gun has the other eye's shine.
+            EXPECT(both ? made.second == 0 : ours ? n == 4 || (made.first < (n == 5 ? 5.5 : 2.6) && made.second < (n == 5 ? 0.05 : 0.025)) : made.first < 2.6 && made.second < 0.015);
         }
-        DepthTap::get().reset();
+        DepthTap::get().reset(); AfwPasses::get().reset(); VelocityTap::get().want(nullptr, 0, 0);
         return;
     }
     for (uint32_t n = 0; n < 4; ++n) { if (n == 3) { last_seen = drawn.views[view_of(*drawn.eye, true)]; } drawn = draw(n); }
     const uint32_t held = *drawn.eye ^ 1;
+    { const auto wide = around(drawn, held), wide_drawn = around(drawn, held ^ 1); EXPECT(wide.first < wide_drawn.first + (ours ? 3.5 : 1.5) && wide.second < wide_drawn.second + (ours ? 0.04 : 0.03)); }
     const auto made = judge(drawn, held, shown, "made eye"), real = judge(drawn, held ^ 1, shown, "drawn eye"), old = judge(drawn, held, before, "its last picture instead");
     EXPECT(!both || (made.first < real.first + 0.05 && made.second == 0 && old.first > made.first * 2));
-    EXPECT(both || real.first < 1.5 && made.first < 2.6 && made.second < 0.0135 && old.first > made.first * 2);
+    EXPECT(both || real.first < 1.5 && made.first < 2.6 && made.second < (ours ? 0.017 : 0.0135) && old.first > made.first * 2);
     last_seen = drawn.views[view_of(*drawn.eye, true)];
     room.post_y += 5 - Room::POST_STEP; drawn = draw(4); // The post jumped by 5 cm since this eye was drawn.
     // QUAD_WARP_PICTURE=<file>: the made picture and the one before it, as a raw file to look at.
-    if (const char* file = std::getenv("QUAD_WARP_PICTURE"); file != nullptr && !timing) { if (auto* out = std::fopen(file, "wb")) { std::fwrite(shown.data(), 1, shown.size(), out); std::fwrite(before.data(), 1, before.size(), out); std::fclose(out); std::printf("  held eye %u\n", *drawn.eye ^ 1); } }
+    if (const char* file = std::getenv("QUAD_WARP_PICTURE"); file != nullptr) { if (auto* out = std::fopen(file, "wb")) { std::fwrite(shown.data(), 1, shown.size(), out); std::fwrite(before.data(), 1, before.size(), out); std::fclose(out); std::printf("  held eye %u\n", *drawn.eye ^ 1); } }
     const auto moved = judge(drawn, *drawn.eye ^ 1, shown, "made eye, post moved"); EXPECT(moved.second < (both ? 1e-9 : 0.035)); // What is wrong are rims one pixel wide; the jump is the hardest case: no movement tells of it.
     // Reeds each eye sees elsewhere, though nothing moves: this eye's own picture has them right. Without the rule it has not.
     std::array<double, 2> reeds{};
@@ -382,14 +447,15 @@ static void warp(IDXGIAdapter* adapter, const char* name, bool timing, bool both
         reeds[with] = judge(drawn, *drawn.eye ^ 1, shown, with ? "made eye, reeds" : "made eye, reeds, without the rule").second;
     }
     compositor.set_tint(0);
-    EXPECT(both || (reeds[1] < 0.028 && reeds[0] > reeds[1] * 1.8));
+    /* UEVR's has no such rule. */ EXPECT(both || ours || (reeds[1] < 0.028 && reeds[0] > reeds[1] * 1.8));
     room.lean = 0;
     if (timing) {
         UINT64 *stamps{}, frequency{};
-        if (SUCCEEDED(queue->GetTimestampFrequency(&frequency)) && SUCCEEDED(times->Map(0, nullptr, (void**)&stamps))) { std::printf("  %s: warp and composite %.3f ms\n", name, 1000.0 * double(stamps[1] - stamps[0]) / frequency); times->Unmap(0, nullptr); }
+        if (SUCCEEDED(queue->GetTimestampFrequency(&frequency)) && SUCCEEDED(times->Map(0, nullptr, (void**)&stamps))) { std::printf("  %s: warp and composite %.3f ms, before DLSS %.3f ms\n", name, 1000.0 * double(stamps[1] - stamps[0]) / frequency, 1000.0 * double(stamps[3] - stamps[2]) / frequency); times->Unmap(0, nullptr); }
     }
     if (messages) { for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) { SIZE_T size{}; messages->GetMessage(i, nullptr, &size); std::vector<uint8_t> raw(size); auto* m = (D3D12_MESSAGE*)raw.data(); messages->GetMessage(i, m, &size); if (m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING && m->ID != D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE) { ++failures; std::printf("  %s\n", m->pDescription); if (i > 12) { break; } } } }
-    DepthTap::get().reset();
+    EXPECT(!ours || AfwPasses::get().times() > made_by_ours + 4); // It was this warp that made them.
+    DepthTap::get().reset(); AfwPasses::get().reset(); VelocityTap::get().want(nullptr, 0, 0);
 }
 
 static void run(IDXGIAdapter* adapter, const char* name, bool timing) {
@@ -1145,14 +1211,21 @@ int main(int argc, char** argv) {
     ComPtr<IDXGIFactory6> factory;
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) { return 1; }
     ComPtr<IDXGIAdapter1> adapter;
-    // "warp" or "composite" does only that part, so that they can run side by side.
-    const bool all = argc < 2, warps = all || std::strcmp(argv[1], "warp") == 0, composites = all || std::strcmp(argv[1], "composite") == 0;
-    if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)))) { if (composites) { run(adapter.Get(), "software", false); } if (warps) { warp(adapter.Get(), "warp, software", false); } }
+    // "warp", "ours" (the warp of Alternate Frame Warping) or "composite" does only that part, so that they can run side by side. "ours 2": only its third scene.
+    const auto scene = [&](int n) { return argc < 3 || std::atoi(argv[2]) == n; };
+    const bool all = argc < 2, ours = all || std::strcmp(argv[1], "ours") == 0, warps = all || std::strcmp(argv[1], "warp") == 0, composites = all || std::strcmp(argv[1], "composite") == 0;
+    if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)))) { if (composites) { run(adapter.Get(), "software", false); } if (warps) { warp(adapter.Get(), "warp, software", false); } if (ours && scene(0)) { warp(adapter.Get(), "UEVR's warp, software", false, false, false, true); } }
     adapter.Reset();
     DXGI_ADAPTER_DESC1 desc{};
     if (SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))) &&
         SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
         if (composites) { run(adapter.Get(), "graphics card", false); run(adapter.Get(), "graphics card, full size", true); }
+        if (ours) {
+            if (scene(1)) { warp(adapter.Get(), "UEVR's warp, graphics card", false, false, false, true); }
+            if (scene(2)) { warp(adapter.Get(), "UEVR's warp, full size", true, false, false, true); }
+            if (scene(3)) { warp(adapter.Get(), "UEVR's warp, both centres drawn", false, true, false, true); }
+            if (scene(4)) { warp(adapter.Get(), "UEVR's warp, the kind changes", false, false, true, true); }
+        }
         if (warps) { warp(adapter.Get(), "warp, graphics card", false); warp(adapter.Get(), "warp, full size", true); warp(adapter.Get(), "both centres drawn", false, true); warp(adapter.Get(), "both centres drawn, full size", true, true); warp(adapter.Get(), "kinds changing", false, true, true); }
     }
     std::printf("quad-view compositor: %d failed\n", failures);

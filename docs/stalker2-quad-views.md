@@ -62,6 +62,7 @@ The addresses in the game are found by patterns, never fixed. When one is not fo
 | File | What it does |
 | --- | --- |
 | [`FrameWarp.hpp`](../src/mods/vr/FrameWarp.hpp) | The frame warp for quad views: one eye's outer and inner view are drawn a frame, the other eye's two are made from that eye's last picture and the one just drawn (shaders/quad_views_warp.fx) |
+| [`QuadAfwWarp.hpp`](../src/mods/vr/QuadAfwWarp.hpp) | UEVR's own frame warp, made for Alternate Frame Warping, for the two views of an eye (shaders/afw_*.hlsl, shaders/quad_views_afw.hlsl). "Quad Views: Frame Warp by UEVR" chooses between it and the one above |
 | [`quad_views_warp.fx`](../src/mods/vr/shaders/quad_views_warp.fx) | The frame warp for quad views: one eye is drawn a frame, and the other eye's outer and inner view are made here from A, that eye's own last picture, and B, the picture just drawn for the other eye, with the depth of both |
 | [`WarpChoice.hpp`](../src/mods/vr/WarpChoice.hpp) | Frame warp for quad views comes in two steps |
 | [`WarpRecorder.hpp`](../src/mods/vr/WarpRecorder.hpp) | Records what the frame warp works with, so that it can be done again without the game (tests/WarpReplay.cpp) and compared with the picture the same eye really gets one frame later |
