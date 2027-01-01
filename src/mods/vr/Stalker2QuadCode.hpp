@@ -368,7 +368,10 @@ private:
 // UpdateRadianceCaches(graph, frame data, inputs, outputs, scene, family, all light changed, pass flags), up to its stack cookie.
 // It traces light into probes placed in the world around the camera, for one or two caches of one view, and describes each
 // result in a block that the view's later passes read. An inner view stands where its outer view stands and sees a part of
-// what that one sees, so the outer view's probes serve both.
+// what that one sees, so the outer view's probes could serve both. But the engine only fills the probes that the asking view
+// needs, and finds those from its samples on the screen, which lie further apart in the outer view. Far away the inner view then
+// asks for probes nobody filled and reads the memory of others: blocks in the wrong colour that flash along distant trees and
+// houses. So it is off unless asked for, and each view has its own caches, as the engine means it.
 inline constexpr std::array<int16_t, 139> LIGHT_CACHE_UPDATE{
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x08, 0x00, 0x00, 0x44, 0x0F, 0x29, 0xBC, 0x24, 0xE0, 0x08, 0x00, 0x00,
     0x66, 0x44, 0x0F, 0x29, 0xB4, 0x24, 0xD0, 0x08, 0x00, 0x00, 0x66, 0x44, 0x0F, 0x29, 0xAC, 0x24, 0xC0, 0x08, 0x00, 0x00, 0x66, 0x44, 0x0F, 0x29, 0xA4, 0x24, 0xB0, 0x08,

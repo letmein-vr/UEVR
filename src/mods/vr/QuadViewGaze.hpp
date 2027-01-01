@@ -34,7 +34,7 @@ static_assert(sizeof(GazeLayerView) == 88 && sizeof(GazeLayerSnapshot) == 368);
 inline constexpr int32_t TEST_GAZE_OFF = 1 << 30;
 inline std::atomic<int32_t> g_test_gaze_x{TEST_GAZE_OFF}, g_test_gaze_y{0};
 inline std::atomic<bool> g_test_gaze_wander{}; // With gaze_x set: moves all the time, as real eyes do.
-inline std::atomic<bool> g_test_share_light{true}; // Tests compare with and without.
+inline std::atomic<bool> g_share_light{}; // As set in the menu: inner views use their outer view's light caches. See Stalker2QuadCode.hpp, LightCaches.
 inline std::atomic<bool> g_test_merge_culling{true};
 inline std::atomic<bool> g_test_merge_materials{true}; // One run of each Nanite material for all views, see MaterialTwins.hpp.
 inline std::atomic<bool> g_test_share_fog_light{true};

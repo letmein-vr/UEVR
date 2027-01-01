@@ -2208,6 +2208,7 @@ void D3D12Component::composite_quad_views(VR* vr, ID3D12Resource* scene, D3D12_R
     std::scoped_lock lock{commands.mtx};
     m_quad_view_compositor.set_tint(uevr::quad_views::g_test_warp_tint.load(std::memory_order_relaxed));
     uevr::quad_views::g_afw_engine.store(vr->m_quad_afw_engine->value());
+    uevr::quad_views::g_share_light.store(vr->m_quad_share_light->value(), std::memory_order_relaxed);
     uevr::quad_views::g_afw_still.store(vr->m_ignore_motion_threshold->value());
     if (const auto& afw = uevr::quad_views::AfwPasses::get(); drawn->eye) {
         SPDLOG_INFO_EVERY_N_SEC(30, "[QuadViews] Frame warp by {}: UEVR's has made {} pictures so far, motion of near things measured: outer view {}, sharp area {}", uevr::quad_views::g_afw_engine.load() ? "UEVR" : "quad views' own", afw.times(), afw.with_velocity(false), afw.with_velocity(true));

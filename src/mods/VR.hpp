@@ -1909,6 +1909,7 @@ private:
     const ModSlider::Ptr m_quad_view_size{ ModSlider::create(generate_name("QuadViewSize"), float(uevr::quad_views::SHARP_LEAST), float(uevr::quad_views::SHARP_MOST), 42.0f) };
     const ModToggle::Ptr m_quad_frame_warp{ ModToggle::create(generate_name("QuadFrameWarp"), false) };
     const ModToggle::Ptr m_quad_afw_engine{ ModToggle::create(generate_name("QuadFrameWarpByUEVR"), true) }; // QuadAfwWarp.hpp
+    const ModToggle::Ptr m_quad_share_light{ ModToggle::create(generate_name("QuadShareLight"), false) };
     const ModToggle::Ptr m_quad_warp_automatic{ ModToggle::create(generate_name("QuadWarpAutomatic"), true) }; // WarpChoice.hpp
     const ModToggle::Ptr m_quad_both_centres{ ModToggle::create(generate_name("QuadDrawBothSharp"), false) };
     const ModCombo::Ptr m_quad_outer_level{ ModCombo::create(generate_name("QuadOuterDLSS"), {"Same as the Game", "Quality", "Balanced", "Performance", "Ultra Performance"}, 2) };
@@ -2263,6 +2264,7 @@ public:
             *m_quad_wide_size,
             *m_quad_frame_warp,
             *m_quad_afw_engine,
+            *m_quad_share_light,
             *m_quad_warp_automatic,
             *m_quad_both_centres,
             *m_quad_outer_level,

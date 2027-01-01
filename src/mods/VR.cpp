@@ -9086,7 +9086,7 @@ void VR::on_frame() {
                     if (name == "quad_size") { m_quad_view_size->value() = (float)value; }
                     if (name == "quad_wide") { m_quad_wide_size->value() = (float)value; }
                     if (name == "shared_eyes") { m_shared_eyes->value() = value != 0; }
-                    if (name == "share_light") { uevr::quad_views::g_test_share_light.store(value != 0); }
+                    if (name == "share_light") { m_quad_share_light->value() = value != 0; }
                     if (name == "share_fog_light") { uevr::quad_views::g_test_share_fog_light.store(value != 0); }
                     if (name == "share_casters") { uevr::quad_views::g_test_share_casters.store(value != 0); }
                     if (name == "lens_mask") { uevr::quad_views::g_test_lens_mask.store(value != 0); }
@@ -10137,6 +10137,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_quad_outer_level->draw("Quad Views: DLSS / FSR Outside the Sharp Area");
                 m_quad_edge_rr->draw("Quad Views: Ray Reconstruction Outside the Sharp Area");
                 ImGui::TextWrapped("The sharp area keeps the level set in the game, DLAA or native FSR for example. If the game's level is lower than this one, everything uses the game's. Ray Reconstruction is DLSS only.");
+                m_quad_share_light->draw("Quad Views: Share Indirect Light with the Surroundings");
+                ImGui::TextWrapped("Slightly faster, but distant things in the sharp area can flash in blocks of a wrong colour.");
                 m_quad_split->draw("Quad Views: Frame Generation at Drawn Size (OFXR-Bridge)");
                 m_bridge_straight->draw("OFXR-Bridge: Straight to SteamVR While Nothing Is Generated (Off, or Auto at 1x)");
                 m_quad_fast_dlss->draw("Quad Views: Faster DLSS Outside the Sharp Area");

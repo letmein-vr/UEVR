@@ -6148,7 +6148,7 @@ private:
     bool m_missing{};
 };
 
-// Reflections may take light from the probes of Lumen's radiance cache. An inner view uses its outer view's cache, which holds
+// Reflections may take light from the probes of Lumen's radiance cache. An inner view may use its outer view's cache, which holds
 // only the probes the outer view asked for: glass in the sharp area showed the memory of the others as coloured streaks. Four
 // views therefore go without, which is Unreal's own default and slightly faster.
 void set_reflection_cache(bool allowed) {
@@ -7848,11 +7848,9 @@ safetyhook::InlineHook g_light_cache_hook{};
 
 void update_light_caches(void* graph, void* frame, void* inputs, void* outputs, void* scene, void* family, bool all_changed, uint16_t flags) {
     static uevr::quad_views::stalker2::LightCaches caches{};
-    if (uevr::quad_views::g_test_share_light.load(std::memory_order_relaxed) && caches.reuse(graph, inputs, outputs)) {
-        static bool said{};
-        if (!std::exchange(said, true)) { SPDLOG_INFO("[QuadViews] An inner view now uses its outer view's light caches"); }
-        return;
-    }
+    const bool share = uevr::quad_views::g_share_light.load(std::memory_order_relaxed);
+    if (static int said{-1}; std::exchange(said, int(share)) != int(share)) { SPDLOG_INFO("[QuadViews] Light caches: {}", share ? "the inner views use those of their outer views" : "one set per view"); }
+    if (share && caches.reuse(graph, inputs, outputs)) { return; }
     uevr::quad_views::call_original<void>(g_light_cache_hook, graph, frame, inputs, outputs, scene, family, all_changed, flags);
     caches.keep(graph, inputs, outputs);
 }
@@ -8046,7 +8044,7 @@ void install_game_changes() {
     if (const auto update = s2::find_light_cache_update(code)) {
         g_light_cache_hook = safetyhook::create_inline(reinterpret_cast<void*>(code.data() + *update), &update_light_caches);
     }
-    SPDLOG_INFO("[QuadViews] One set of light caches per eye: {}", g_light_cache_hook ? "on" : "off, the game's function was not found");
+    SPDLOG_INFO("[QuadViews] One set of light caches per eye: {}", g_light_cache_hook ? "possible" : "off, the game's function was not found");
     install_final_gather(code);
     if (const auto post = s2::find_post_processing(code)) {
         g_picture_halvings = reinterpret_cast<int32_t**>(code.data() + post->halvings);
